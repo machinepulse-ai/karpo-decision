@@ -1,7 +1,8 @@
-"""Salted content-free request/prefix/image hash logging in ``serve.hashing`` and ``serve.server``:
+"""Opt-in salted content-free request/prefix/image hash logging in ``serve.hashing`` and ``serve.server``:
 31B (``karpo-blocks-v1``) and 27B-act (``karpo-joint-preview-v1`` / ``karpo-joint-v1``), single- and multi-question
 requests, overflow splits, legacy and inline images, growing state prefixes across 512/1024/2048/4096 boundaries,
-salt env and random fallback, zero plaintext/salt leakage, and execution outside ``Runner.lock``."""
+strict opt-in activation via ``KARPO_LOG_HASH_SALT`` (disabled when unset, empty, or whitespace-only), zero
+plaintext/salt leakage, and execution outside ``Runner.lock``."""
 
 from __future__ import annotations
 
@@ -23,10 +24,14 @@ from karpo_decision.codes import candidates
 from karpo_decision.encoding import Encoded, Encoder, image_bytes, image_size
 from karpo_decision.families.gemma.vision import ImageTokens, PlannedImage
 from karpo_decision.serve import server
-from karpo_decision.serve.hashing import LOG_HASH_SALT_ENV, PREFIX_THRESHOLDS, RequestHasher
+from karpo_decision.serve.hashing import LOG_HASH_SALT_ENV, PREFIX_THRESHOLDS, RequestHasher, derive_key
 from karpo_decision.templates import BlockTemplate, JointTemplate, PreviewTemplate
 
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
+HASH_KEYS = frozenset({"req_h", "shared_h", "state_h", "pfx_h", "img_h"})
+PRE_PR_REQUEST_LOG_KEYS = [
+    "event", "status", "questions", "tokens", "sequences", "encode_ms", "share_ms", "model_ms", "total_ms",
+]
 
 QUESTION_A = {
     "type": "choice",
@@ -609,46 +614,145 @@ def test_sequence_framing_prevents_boundary_collisions() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Salt handling: env determinism, >64-byte salt, sensitivity, random fallback
+# 4. Opt-in activation & salt handling: disabled default, validation, determinism, >64-byte salt, sensitivity
 # ---------------------------------------------------------------------------
 
 
-def test_salt_determinism_long_salt_sensitivity_and_random_fallback(
-    monkeypatch: pytest.MonkeyPatch, gemma_encoder: Encoder
+@pytest.mark.parametrize("env_val", [None, "", " ", "\t", "\n", "  \t\n\r ", "\u00a0"])
+def test_from_env_returns_none_when_unset_empty_or_whitespace(
+    monkeypatch: pytest.MonkeyPatch, env_val: str | None
 ) -> None:
-    req = {"state": "hello checkout", "questions": {"q1": QUESTION_A, "q2": QUESTION_B},
-           "images": [data_url(make_png((9, 8, 7)))]}
+    if env_val is None:
+        monkeypatch.delenv(LOG_HASH_SALT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(LOG_HASH_SALT_ENV, env_val)
+    assert RequestHasher.from_env() is None
+
+
+def test_direct_hasher_and_derive_key_reject_empty_whitespace_and_invalid_types() -> None:
+    for bad in ("", " ", "\t\n ", "\u00a0", b"", b" ", b"\t\n\r "):
+        with pytest.raises(ValueError, match="empty or whitespace"):
+            derive_key(bad)
+        with pytest.raises(ValueError, match="empty or whitespace"):
+            RequestHasher(bad)
+
+    with pytest.raises(TypeError, match="bytes or str"):
+        derive_key(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="bytes or str"):
+        RequestHasher(None)  # type: ignore[arg-type]
+
+    # Non-whitespace binary bytes (including NUL) and whitespace-padded non-empty strings are accepted verbatim.
+    assert len(derive_key(b"\x00")) == 32
+    assert derive_key(b"\x00\x01") == derive_key(bytearray(b"\x00\x01"))
+    assert derive_key("  secret  ") == derive_key(b"  secret  ")
+    assert derive_key("  secret  ") != derive_key("secret")
+
+
+def test_salt_determinism_long_salt_and_sensitivity(
+    monkeypatch: pytest.MonkeyPatch, gemma_encoder: Encoder, fast_tokenizer: PreTrainedTokenizerFast
+) -> None:
+    req = {
+        "state": state_with_tokens(fast_tokenizer, 600),
+        "questions": {"q1": QUESTION_A, "q2": QUESTION_B},
+        "images": [data_url(make_png((9, 8, 7)))],
+    }
     plan = gemma_encoder.plan(req, 32_768)
 
     # Fixed salt > 64 bytes (and multi-byte UTF-8) is deterministic across replicas.
     long_salt = ("replica-shared-secret-" * 5) + "\u4e2d\u6587"
     assert len(long_salt.encode("utf-8")) > 64
     monkeypatch.setenv(LOG_HASH_SALT_ENV, long_salt)
-    h_rep1 = RequestHasher.from_env().hash_request(plan, req)
-    h_rep2 = RequestHasher.from_env().hash_request(plan, req)
+    hasher_1 = RequestHasher.from_env()
+    hasher_2 = RequestHasher.from_env()
+    assert hasher_1 is not None and hasher_2 is not None
+    h_rep1 = hasher_1.hash_request(plan, req)
+    h_rep2 = hasher_2.hash_request(plan, req)
     assert h_rep1 == h_rep2
+    assert set(h_rep1) == HASH_KEYS
 
     # Different salt changes every hash field.
     monkeypatch.setenv(LOG_HASH_SALT_ENV, long_salt + "!")
-    h_other = RequestHasher.from_env().hash_request(plan, req)
-    for field in ("req_h", "shared_h", "state_h", "img_h"):
+    hasher_other = RequestHasher.from_env()
+    assert hasher_other is not None
+    h_other = hasher_other.hash_request(plan, req)
+    for field in HASH_KEYS:
         assert h_rep1[field] != h_other[field]
 
-    # Unset and empty env var fall back to per-instance random salt.
-    for env_val in (None, ""):
-        if env_val is None:
-            monkeypatch.delenv(LOG_HASH_SALT_ENV, raising=False)
-        else:
-            monkeypatch.setenv(LOG_HASH_SALT_ENV, env_val)
-        inst_a = RequestHasher.from_env()
-        inst_b = RequestHasher.from_env()
-        assert inst_a.hash_request(plan, req) == inst_a.hash_request(plan, req)
-        assert inst_a.hash_request(plan, req)["req_h"] != inst_b.hash_request(plan, req)["req_h"]
+    # Non-empty salt with surrounding whitespace activates hashing and hashes exact UTF-8 bytes verbatim.
+    padded_salt = "  replica-salt  "
+    monkeypatch.setenv(LOG_HASH_SALT_ENV, padded_salt)
+    padded_hasher = RequestHasher.from_env()
+    assert padded_hasher is not None
+    h_padded = padded_hasher.hash_request(plan, req)
+    assert h_padded == RequestHasher(padded_salt).hash_request(plan, req)
+    assert h_padded["req_h"] != RequestHasher("replica-salt").hash_request(plan, req)["req_h"]
 
 
 # ---------------------------------------------------------------------------
-# 5. End-to-end HTTP server logging, zero plaintext/salt leakage, Runner.lock isolation
+# 5. End-to-end HTTP server logging (opt-in disabled & enabled), zero leakage, Runner.lock isolation
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("env_val", [None, "", "  \t\n "])
+@pytest.mark.parametrize("fixture_name", ["gemma_encoder", "qwen_preview_encoder"])
+def test_http_server_opt_in_disabled_emits_pre_pr_log_schema_byte_for_byte(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_val: str | None,
+    fixture_name: str,
+    fast_tokenizer: PreTrainedTokenizerFast,
+) -> None:
+    """When ``KARPO_LOG_HASH_SALT`` is unset, empty, or whitespace-only, ``Server.hasher`` is ``None``, no hash
+    computation occurs, and ``event="request"`` stdout JSON matches the pre-PR schema byte-for-byte."""
+    monkeypatch.setattr(server.torch.cuda, "set_device", lambda device: None)
+    if env_val is None:
+        monkeypatch.delenv(LOG_HASH_SALT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(LOG_HASH_SALT_ENV, env_val)
+
+    def forbid_hash(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("hash_request must never run when KARPO_LOG_HASH_SALT is unset/empty/whitespace")
+
+    monkeypatch.setattr(RequestHasher, "hash_request", forbid_hash)
+
+    logged = threading.Event()
+    real_log = server.log
+
+    def spy_log(**fields: Any) -> None:
+        real_log(**fields)
+        logged.set()
+
+    monkeypatch.setattr(server, "log", spy_log)
+
+    encoder: Encoder = request.getfixturevalue(fixture_name)
+    httpd, _ = start_server(EncodingDecider(encoder))
+    try:
+        assert httpd.hasher is None
+        raw_png = make_png((12, 34, 56))
+        body = {
+            "state": {
+                "page": state_with_tokens(fast_tokenizer, 600),
+                "viewport_screenshot": {"type": "image_url", "image_url": {"url": data_url(raw_png)}},
+            },
+            "questions": {"q1": QUESTION_A, "q2": QUESTION_B},
+        }
+        status, resp = http_post(httpd, body)
+        assert status == 200
+        assert set(resp["answers"]) == {"q1", "q2"}
+        assert logged.wait(5.0)
+
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        entry = json.loads(lines[0])
+        assert entry["event"] == "request" and entry["status"] == 200
+        assert not (HASH_KEYS & entry.keys())
+        assert list(entry.keys()) == PRE_PR_REQUEST_LOG_KEYS
+        expected_line = json.dumps({key: entry[key] for key in PRE_PR_REQUEST_LOG_KEYS})
+        assert lines[0] == expected_line
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_http_server_logs_hashes_and_leaks_no_plaintext_or_salt(
@@ -665,6 +769,7 @@ def test_http_server_logs_hashes_and_leaks_no_plaintext_or_salt(
     _, wait_logs = capture_logs(monkeypatch)
     httpd, _ = start_server(EncodingDecider(gemma_encoder))
     try:
+        assert httpd.hasher is not None
         raw_png = make_png((12, 34, 56), canary=image_canary)
         b64_png = base64.b64encode(raw_png).decode("ascii")
         long_state = state_canary + " " + state_with_tokens(fast_tokenizer, 600)
@@ -682,15 +787,21 @@ def test_http_server_logs_hashes_and_leaks_no_plaintext_or_salt(
         assert set(resp["answers"]) == {"q1", "q2"}
         assert resp["usage"]["output_tokens"] == 0
 
+        # Repeating the same request produces identical deterministic hashes.
+        status_2, _ = http_post(httpd, body)
+        assert status_2 == 200
+
         # Healthz and error responses keep existing logging behavior without hash fields.
         health_status, health_body = http_get(httpd, "/healthz")
         assert health_status == 200 and health_body["ok"] is True
         err_status, _ = http_post(httpd, {"state": "x", "questions": {}})
         assert err_status == 422
 
-        entries = wait_logs(2)
-        assert len(entries) == 2
-        ok_log = next(e for e in entries if e["status"] == 200)
+        entries = wait_logs(3)
+        assert len(entries) == 3
+        ok_logs = [e for e in entries if e["status"] == 200]
+        assert len(ok_logs) == 2
+        ok_log, ok_log_2 = ok_logs
         err_log = next(e for e in entries if e["status"] == 422)
         assert ok_log["event"] == "request" and ok_log["status"] == 200
         assert HEX16.match(ok_log["req_h"])
@@ -698,9 +809,11 @@ def test_http_server_logs_hashes_and_leaks_no_plaintext_or_salt(
         assert HEX16.match(ok_log["state_h"])
         assert set(ok_log["pfx_h"]) == {"512"} and HEX16.match(ok_log["pfx_h"]["512"])
         assert len(ok_log["img_h"]) == 1 and HEX16.match(ok_log["img_h"][0])
+        for field in HASH_KEYS:
+            assert ok_log[field] == ok_log_2[field]
 
         assert err_log["event"] == "request" and err_log["status"] == 422
-        assert not ({"req_h", "shared_h", "state_h", "pfx_h", "img_h"} & err_log.keys())
+        assert not (HASH_KEYS & err_log.keys())
 
         serialized = json.dumps(ok_log)
         for canary in (salt_canary, state_canary, question_canary, option_canary, image_canary, b64_png[:24],

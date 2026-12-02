@@ -1,13 +1,17 @@
-"""Content-free salted request and prefix hashes for structured server request logs.
+"""Opt-in content-free salted request and prefix hashes for structured server request logs.
 
-Computes 64-bit (16 lowercase hex character) keyed BLAKE2b digests from encoded token sequences and raw image bytes,
-using a 32-byte key derived via ``SHA-256(salt_bytes)`` so arbitrary salt lengths (including >64 bytes) work safely,
-with per-field domain separation via BLAKE2b personalization. The salt is read once from ``KARPO_LOG_HASH_SALT``
-(UTF-8) at server initialization so multiple replicas produce matching hashes, or generated once via
-``secrets.token_bytes(32)`` when unset or empty; neither the salt nor any request content is ever logged.
+Activated only when ``KARPO_LOG_HASH_SALT`` is set to a non-empty, non-whitespace value; when unset, empty, or
+whitespace-only, ``RequestHasher.from_env()`` returns ``None`` and no salt is generated, no hashes are computed, and
+no hash fields are added to request logs.
 
-Fields returned for successful ``POST /v1/systemone`` requests (optional fields omitted when not applicable, matching
-``serve/server.py`` conventions):
+When enabled, computes 64-bit (16 lowercase hex character) keyed BLAKE2b digests from encoded token sequences and raw
+image bytes, using a 32-byte key derived via ``SHA-256(salt_bytes)`` so arbitrary salt lengths (including >64 bytes)
+work safely, with per-field domain separation via BLAKE2b personalization. The exact UTF-8 bytes of
+``KARPO_LOG_HASH_SALT`` are read once at server initialization so multiple replicas produce matching hashes; neither
+the salt nor any request content is ever logged.
+
+Fields returned for successful ``POST /v1/systemone`` requests when enabled (optional fields omitted when not
+applicable, matching ``serve/server.py`` conventions):
 
 - ``req_h``: full encoded ``input_ids`` across all sequences in the plan plus raw image digests and byte lengths,
   framed unambiguously with section tags, counts and per-item lengths.
@@ -29,7 +33,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import secrets
 import struct
 import sys
 from collections.abc import Sequence
@@ -41,7 +44,8 @@ import torch
 from ..encoding import Encoded, image_bytes
 from ..protocol import IMAGE_DATA_URL, Request, images_of
 
-#: Environment variable supplying a deployment-level shared salt (UTF-8) across replicas.
+#: Environment variable enabling opt-in request/prefix hash logging with a deployment-level shared salt (UTF-8).
+#: Unset, empty, or whitespace-only disables hash logging completely.
 LOG_HASH_SALT_ENV = "KARPO_LOG_HASH_SALT"
 #: Token prefix thresholds hashed into ``pfx_h``.
 PREFIX_THRESHOLDS = (512, 1024, 2048, 4096)
@@ -60,14 +64,23 @@ DOMAIN_IMG = b"karpo.img.v1"
 _U64 = struct.Struct("<Q")
 
 
-def derive_key(salt: bytes | str | None = None) -> bytes:
-    """Derive a 32-byte BLAKE2b key from ``salt`` via SHA-256 (random 32-byte salt when None or empty)."""
-    if salt is None or salt == b"" or salt == "":
-        raw = secrets.token_bytes(32)
-    elif isinstance(salt, str):
+def derive_key(salt: bytes | str) -> bytes:
+    """Derive a 32-byte BLAKE2b key from a non-empty ``salt`` via SHA-256.
+
+    Raises ``ValueError`` if ``salt`` is empty or whitespace-only (never falls back to a random salt) and
+    ``TypeError`` for unsupported types. For ``str`` salts with non-whitespace content, the exact UTF-8 bytes are
+    hashed verbatim.
+    """
+    if isinstance(salt, str):
+        if not salt.strip():
+            raise ValueError("hash salt must not be empty or whitespace-only")
         raw = salt.encode("utf-8")
-    else:
+    elif isinstance(salt, (bytes, bytearray, memoryview)):
         raw = bytes(salt)
+        if not raw.strip():
+            raise ValueError("hash salt must not be empty or whitespace-only")
+    else:
+        raise TypeError(f"hash salt must be bytes or str, got {type(salt).__name__}")
     return hashlib.sha256(raw).digest()
 
 
@@ -139,18 +152,22 @@ def _shared_ids(plan: Sequence[Encoded]) -> torch.Tensor | None:
 
 
 class RequestHasher:
-    """Salted, content-free request/prefix hasher bound to one server process or deployment salt."""
+    """Opt-in salted, content-free request/prefix hasher bound to an explicit deployment salt."""
 
-    def __init__(self, salt: bytes | str | None = None) -> None:
+    def __init__(self, salt: bytes | str) -> None:
         self._key = derive_key(salt)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
     @classmethod
-    def from_env(cls, env_var: str = LOG_HASH_SALT_ENV) -> RequestHasher:
-        """Build a hasher from ``env_var`` (UTF-8), falling back to a random 32-byte salt when unset or empty."""
-        return cls(os.environ.get(env_var) or None)
+    def from_env(cls, env_var: str = LOG_HASH_SALT_ENV) -> RequestHasher | None:
+        """Build a hasher from ``env_var`` (exact UTF-8 bytes), or return ``None`` when unset, empty, or
+        whitespace-only."""
+        raw = os.environ.get(env_var)
+        if raw is None or not raw.strip():
+            return None
+        return cls(raw)
 
     def hash_request(self, plan: Sequence[Any], request: Request | None = None, *,
                      image_payloads: Sequence[bytes | memoryview] | None = None) -> dict[str, Any]:

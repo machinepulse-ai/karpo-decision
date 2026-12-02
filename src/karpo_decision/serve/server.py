@@ -16,9 +16,10 @@ rank with the fewest in flight, itself included, handing the encoded sequences t
 the two and getting the answers back the same way; it listens once every rank has loaded. A request's first pack gets
 its image pixels, on the rank that runs it, while that rank's GPU runs the request before it (``Decider.prepare``,
 ``PREPARED_AHEAD``). The ``Server-Timing`` header gives the request's encode, share (the hand-over) and model (passes,
-readout, answers) times in milliseconds. Each request is logged as one JSON line without content, including salted
-64-bit truncated request/prefix/image hashes (``serve/hashing.py``; set ``KARPO_LOG_HASH_SALT`` to share salts across
-replicas, otherwise a random salt is generated once at startup).
+readout, answers) times in milliseconds. Each request is logged as one JSON line without content; when
+``KARPO_LOG_HASH_SALT`` is set to a non-empty, non-whitespace value, successful ``POST /v1/systemone`` logs also
+include opt-in salted 64-bit request, shared-block, state, prefix and image hashes (``serve/hashing.py``; disabled
+completely when unset, empty or whitespace-only).
 
 A checkpoint serves through the ``Decider``, warmed up with a text request for a block layout and a screenshot for a
 Qwen3.5 checkpoint. Every checkpoint reads images: the Gemma ones through ``families/gemma/vision.py`` (the 31B's
@@ -276,7 +277,8 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
                  hasher: RequestHasher | None = None) -> None:
         self.ranks, self.name, self.info = ranks, name, info
-        self.hasher = RequestHasher.from_env() if hasher is None else hasher
+        #: Opt-in request/prefix hasher (``None`` when ``KARPO_LOG_HASH_SALT`` is unset, empty or whitespace-only).
+        self.hasher: RequestHasher | None = RequestHasher.from_env() if hasher is None else hasher
         super().__init__(address, Handler)
 
 
@@ -364,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
         tokens = response["usage"]["input_tokens"]
         self._send(200, {"id": f"decision-{uuid.uuid4().hex}", "model": self.server.name,
                          "answers": response["answers"], "usage": {"input_tokens": tokens, "output_tokens": 0}}, timing)
-        hashes = self.server.hasher.hash_request(plan, request)
+        hashes = self.server.hasher.hash_request(plan, request) if self.server.hasher is not None else {}
         log(event="request", status=200, questions=len(response["answers"]), tokens=tokens, sequences=len(plan),
             encode_ms=round(encode_ms, 1), share_ms=round(shared, 1), model_ms=round(model_ms, 1),
             total_ms=round((done - start) * 1000, 1), **hashes)

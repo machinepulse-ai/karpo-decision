@@ -149,13 +149,20 @@ class BlockLayout:
                 raise LengthError(f"the request's images need {need} tokens; the limit is {max_length}")
         return planned
 
-    def shared(self, state: Any, questions: Sequence[Question], images: Sequence[int] = (),
-               reader: Reader | None = None) -> list[int]:
-        """``images``: the legacy images' soft tokens; ``reader``: the request's inline images, if any."""
+    def _shared(self, state: Any, questions: Sequence[Question], images: Sequence[int] = (),
+                reader: Reader | None = None) -> tuple[list[int], int]:
+        """``images``: the legacy images' soft tokens; ``reader``: the request's inline images, if any. Returns the
+        shared block's token ids and the starting offset of the state tokens inside it."""
         ids = self.prefix + self.header
         for question in questions:
             ids += self.item + self.listed(question, reader) + self.newline
-        return ids + self.context + self.image_ids(images) + self.text(state, reader)
+        prefix = ids + self.context + self.image_ids(images)
+        return prefix + self.text(state, reader), len(prefix)
+
+    def shared(self, state: Any, questions: Sequence[Question], images: Sequence[int] = (),
+               reader: Reader | None = None) -> list[int]:
+        """``images``: the legacy images' soft tokens; ``reader``: the request's inline images, if any."""
+        return self._shared(state, questions, images, reader)[0]
 
     def branch(self, question: Question, reader: Reader | None = None) -> list[int]:
         _, texts = options(question)
@@ -175,7 +182,9 @@ class BlockLayout:
         legacy = self.measure_images(vision, resolved.legacy, max_length) if resolved.legacy else []
         reader = Reader(self, vision, resolved, max_length) if resolved.inline else None
         items = list(resolved.questions.items())
-        shared = self.shared(resolved.state, [q for _, q in items], [planned.tokens for planned in legacy], reader)
+        shared, state_start = self._shared(resolved.state, [q for _, q in items],
+                                           [planned.tokens for planned in legacy], reader)
+        state_span = (state_start, len(shared))
         images = legacy + (reader.block() if reader else [])
         branches = []
         for key, q in items:
@@ -189,7 +198,7 @@ class BlockLayout:
             return Encoded(keys=tuple(part[0] for part in parts), counts=tuple(part[1] for part in parts),
                            input_ids=torch.tensor(ids), markers=torch.tensor(markers),
                            positions=torch.tensor(positions), segment_ids=torch.tensor(segments, dtype=torch.int16),
-                           images=tuple(placed) or None)
+                           images=tuple(placed) or None, state_span=state_span, shared_images=len(images))
 
         if len(items) == 1:
             ids = shared + branches[0][2]

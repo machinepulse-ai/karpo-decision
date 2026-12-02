@@ -66,6 +66,12 @@ class Encoded:
     #: Gemma 4 block layouts with images: each image in row order (``vision.PlannedImage``), its pixels prepared at
     #: pack time (``Vision.read`` fills ``pixel_values`` and ``image_position_ids``).
     images: tuple[Any, ...] | None = None
+    #: Half-open token span ``(start, end)`` of the request's ``state`` inside ``input_ids``, for content-free
+    #: request/prefix hash logging (None when not recorded).
+    state_span: tuple[int, int] | None = None
+    #: Block layouts with images: leading entries of ``images`` belonging to the shared block (repeated in each
+    #: sequence on overflow), so multi-sequence plans do not count shared images more than once.
+    shared_images: int = 0
 
     @property
     def length(self) -> int:
@@ -140,25 +146,92 @@ class Encoder:
         return self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                                   enable_thinking=False)
 
+    def _prompt(self, state: Any, questions: Sequence[Question], images: int) -> tuple[str, int, int]:
+        """The chat-templated prompt text and the character span ``(start, end)`` of the escaped state inside it."""
+        prefix = self.template.state_prefix(questions, self.escape)
+        escaped_state = self.escape(describe(state))
+        messages = self.template._messages(prefix, escaped_state, questions, self.codes, self.marker, images,
+                                           self.escape)
+        text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                                  enable_thinking=False)
+        user_text = messages[1]["content"][-1]["text"]
+        user_start = text.find(user_text, len(self.template.system))
+        if user_start < 0:
+            user_start = text.find(user_text)
+        if user_start < 0:
+            return text, -1, -1
+        char_start = user_start + len(prefix)
+        char_end = char_start + len(escaped_state)
+        if text[char_start:char_end] != escaped_state:
+            return text, -1, -1
+        return text, char_start, char_end
+
+    def _state_span(self, text: str, char_start: int, char_end: int, batch: Any, ids: torch.Tensor,
+                    mm: torch.Tensor | None, n_images: int) -> tuple[int, int] | None:
+        if char_start < 0 or char_end < char_start:
+            return None
+        if char_start == char_end:
+            return (0, 0)
+        if batch is not None and getattr(batch, "encodings", None):
+            start = batch.char_to_token(0, char_start)
+            last = batch.char_to_token(0, char_end - 1)
+            if start is not None and last is not None and start <= last:
+                return (start, last + 1)
+        tokenizer = self.processor.tokenizer
+        prefix_ids = tokenizer.encode(text[:char_start], add_special_tokens=False)
+        suffix_ids = tokenizer.encode(text[char_end:], add_special_tokens=False)
+        total = int(ids.numel())
+        bos = 1 if (prefix_ids and total > 1 and int(ids[0]) != prefix_ids[0] and int(ids[1]) == prefix_ids[0]) else 0
+        eos = (1 if (suffix_ids and total > 1 and int(ids[-1]) != suffix_ids[-1] and int(ids[-2]) == suffix_ids[-1])
+               else 0)
+        delta = 0
+        if n_images and mm is not None:
+            img_tok_ids = getattr(self.processor, "image_token_ids", None)
+            n_before = sum(1 for t in prefix_ids if t in img_tok_ids) if img_tok_ids else n_images
+            delta = int((mm == 1).sum()) - n_before
+        ts = bos + len(prefix_ids) + delta
+        if not prefix_ids or (0 < ts <= total and int(ids[ts - 1]) == prefix_ids[-1]):
+            prefix_ok = True
+        elif 2 <= ts <= total and len(prefix_ids) >= 2 and int(ids[ts - 2]) == prefix_ids[-2]:
+            ts -= 1
+            prefix_ok = True
+        else:
+            prefix_ok = False
+        end_idx = total - eos
+        matched = 0
+        while (matched < len(suffix_ids) and matched < end_idx
+               and int(ids[end_idx - 1 - matched]) == suffix_ids[len(suffix_ids) - 1 - matched]):
+            matched += 1
+        te = end_idx - matched
+        suffix_ok = not suffix_ids or matched >= len(suffix_ids) - 1
+        if prefix_ok and suffix_ok and 0 <= ts <= te <= total:
+            return (ts, te)
+        return None
+
     def encode(self, request: Request) -> Encoded:
         """One (validated) request as a single sequence."""
         state, raw_images = images_of(request)
         images = [open_image(value) for value in raw_images]
         questions = list(request["questions"].values())
-        text = self.text(state, questions, len(images))
+        text, char_start, char_end = self._prompt(state, questions, len(images))
+        batch = None
         if images:
             inputs = self.processor(text=[text], images=images, return_tensors="pt")
         else:  # the processor's own result for text alone, without its image bookkeeping
-            ids = self.processor.tokenizer(text, return_tensors="pt")["input_ids"]
+            batch = self.processor.tokenizer(text, return_tensors="pt")
+            ids = batch["input_ids"]
             inputs = {"input_ids": ids, "mm_token_type_ids": torch.zeros_like(ids)}
         ids = inputs["input_ids"][0]
         markers = (ids == self.marker_id).nonzero().flatten()
         if len(markers) != len(questions):
             raise ValueError("readout markers do not match the questions after tokenization")
         mm = inputs.get("mm_token_type_ids")
+        mm_1d = None if mm is None else mm[0]
+        state_span = self._state_span(text, char_start, char_end, batch, ids, mm_1d, len(images))
         return Encoded(keys=tuple(request["questions"]), counts=tuple(len(options(q)[0]) for q in questions),
-                       input_ids=ids, markers=markers, mm_token_type_ids=None if mm is None else mm[0],
-                       pixel_values=inputs.get("pixel_values"), image_grid_thw=inputs.get("image_grid_thw"))
+                       input_ids=ids, markers=markers, mm_token_type_ids=mm_1d,
+                       pixel_values=inputs.get("pixel_values"), image_grid_thw=inputs.get("image_grid_thw"),
+                       state_span=state_span)
 
     def plan(self, request: Request, max_length: int | None) -> list[Encoded]:
         """The request as one sequence, its questions halved until every part fits ``max_length`` (a block template's

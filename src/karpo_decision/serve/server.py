@@ -16,7 +16,9 @@ rank with the fewest in flight, itself included, handing the encoded sequences t
 the two and getting the answers back the same way; it listens once every rank has loaded. A request's first pack gets
 its image pixels, on the rank that runs it, while that rank's GPU runs the request before it (``Decider.prepare``,
 ``PREPARED_AHEAD``). The ``Server-Timing`` header gives the request's encode, share (the hand-over) and model (passes,
-readout, answers) times in milliseconds. Each request is logged as one JSON line without content.
+readout, answers) times in milliseconds. Each request is logged as one JSON line without content, including salted
+64-bit truncated request/prefix/image hashes (``serve/hashing.py``; set ``KARPO_LOG_HASH_SALT`` to share salts across
+replicas, otherwise a random salt is generated once at startup).
 
 A checkpoint serves through the ``Decider``, warmed up with a text request for a block layout and a screenshot for a
 Qwen3.5 checkpoint. Every checkpoint reads images: the Gemma ones through ``families/gemma/vision.py`` (the 31B's
@@ -62,6 +64,7 @@ from ..protocol import ASSETS, IMAGE_DATA_URL, IMAGE_URL, VIEWPORT_SCREENSHOT, R
 from ..templates import BLOCKS, template
 from . import graphs, qwen_fp8, qwen_graphs, wire
 from .fp8 import quantize
+from .hashing import RequestHasher
 from .paths import backbone_type, path_name, require
 
 #: ``graphs`` is also an option of ``load_decider``, which would hide the module there.
@@ -270,8 +273,10 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 256
 
-    def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any]) -> None:
+    def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
+                 hasher: RequestHasher | None = None) -> None:
         self.ranks, self.name, self.info = ranks, name, info
+        self.hasher = RequestHasher.from_env() if hasher is None else hasher
         super().__init__(address, Handler)
 
 
@@ -359,9 +364,10 @@ class Handler(BaseHTTPRequestHandler):
         tokens = response["usage"]["input_tokens"]
         self._send(200, {"id": f"decision-{uuid.uuid4().hex}", "model": self.server.name,
                          "answers": response["answers"], "usage": {"input_tokens": tokens, "output_tokens": 0}}, timing)
+        hashes = self.server.hasher.hash_request(plan, request)
         log(event="request", status=200, questions=len(response["answers"]), tokens=tokens, sequences=len(plan),
             encode_ms=round(encode_ms, 1), share_ms=round(shared, 1), model_ms=round(model_ms, 1),
-            total_ms=round((done - start) * 1000, 1))
+            total_ms=round((done - start) * 1000, 1), **hashes)
 
 
 def positive(text: str) -> int:

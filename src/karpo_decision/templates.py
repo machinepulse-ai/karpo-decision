@@ -32,9 +32,16 @@ class JointTemplate:
         "coded options and a readout point; at each readout point, give the code of that question's best option."
     )
 
-    def messages(self, state: str, questions: Sequence[Question], codes: Sequence[str], marker: str,
-                 images: int, escape: Any) -> list[dict[str, Any]]:
-        parts = ["State:\n" + escape(state)]
+    def _preview(self, questions: Sequence[Question], escape: Any) -> str:
+        return ""
+
+    def state_prefix(self, questions: Sequence[Question], escape: Any) -> str:
+        """The text placed immediately before the escaped state in the user message."""
+        return self._preview(questions, escape) + "State:\n"
+
+    def _messages(self, prefix: str, escaped_state: str, questions: Sequence[Question], codes: Sequence[str],
+                  marker: str, images: int, escape: Any) -> list[dict[str, Any]]:
+        parts = [prefix + escaped_state]
         for number, question in enumerate(questions, start=1):
             _, texts = options(question)
             lines = [f"{code}: {escape(text)}" for code, text in zip(codes, texts, strict=False)]
@@ -43,6 +50,11 @@ class JointTemplate:
         content: list[dict[str, Any]] = [{"type": "image"} for _ in range(images)]
         content.append({"type": "text", "text": "\n\n".join(parts)})
         return [{"role": "system", "content": self.system}, {"role": "user", "content": content}]
+
+    def messages(self, state: str, questions: Sequence[Question], codes: Sequence[str], marker: str,
+                 images: int, escape: Any) -> list[dict[str, Any]]:
+        return self._messages(self.state_prefix(questions, escape), escape(state), questions, codes, marker, images,
+                              escape)
 
 
 class PreviewTemplate(JointTemplate):
@@ -57,15 +69,10 @@ class PreviewTemplate(JointTemplate):
         "point, give the code of that question's best option."
     )
 
-    def messages(self, state: str, questions: Sequence[Question], codes: Sequence[str], marker: str,
-                 images: int, escape: Any) -> list[dict[str, Any]]:
-        messages = super().messages(state, questions, codes, marker, images, escape)
+    def _preview(self, questions: Sequence[Question], escape: Any) -> str:
         preview = "\n".join(f"{number}. {escape(describe(question.get('instructions') or DEFAULT_INSTRUCTIONS))}"
                             for number, question in enumerate(questions, start=1))
-        text = messages[1]["content"][-1]
-        text["text"] = "Questions:\n" + preview + "\n\n" + text["text"]
-        messages[0]["content"] = self.system
-        return messages
+        return "Questions:\n" + preview + "\n\n"
 
 
 class BlockTemplate:

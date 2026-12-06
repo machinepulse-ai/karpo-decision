@@ -11,7 +11,7 @@ cuda-bindings==13.4.4
 cuda-pathfinder==1.8.4
 cuda-toolkit==13.0.3.0
 einops==0.8.2
-filelock==4.2.4
+filelock==4.3.0
 fla-core==0.5.2
 flash-linear-attention==0.5.2
 fsspec==2026.9.0

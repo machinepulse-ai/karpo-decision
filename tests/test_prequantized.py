@@ -302,6 +302,23 @@ def test_projections_with_their_own_input_scales_quantize_their_input_themselves
     assert all(torch.isfinite(row).all() for row in logits.values())
 
 
+def test_names_saved_from_the_generation_model_load_too(nvfp4_copy, tmp_path):
+    import shutil
+
+    copy = tmp_path / "prefixed"
+    shutil.copytree(nvfp4_copy, copy)
+    index = json.loads((copy / prequantized.WEIGHTS_INDEX).read_text())
+    for shard in sorted(set(index["weight_map"].values())):
+        with safe_open(str(copy / shard), "pt") as f:
+            tensors = {prequantized.GENERATION_PREFIX + k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
+        save_file(tensors, str(copy / shard))
+    index["weight_map"] = {prequantized.GENERATION_PREFIX + k: v for k, v in index["weight_map"].items()}
+    (copy / prequantized.WEIGHTS_INDEX).write_text(json.dumps(index))
+    want = checkpoints.load(nvfp4_copy, "cpu").backbone.state_dict()
+    got = checkpoints.load(copy, "cpu").backbone.state_dict()
+    assert want.keys() == got.keys() and all(torch.equal(want[k], got[k]) for k in want)
+
+
 def test_a_copy_missing_a_tensor_is_refused(nvfp4_copy, tmp_path):
     import shutil
 

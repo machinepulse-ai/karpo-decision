@@ -43,6 +43,9 @@ FRAMEWORK = "pt"
 CUDA, META = "cuda", "meta"
 #: The attention the backbone is built with, as ``families.gemma.load_backbone`` builds it.
 ATTENTION = "sdpa"
+#: The prefix of tensor names saved from the conditional-generation model (llm-compressor's output, for one); the
+#: backbone's own names are without it.
+GENERATION_PREFIX = "model."
 #: The compressed-tensors format of each scheme.
 FORMATS = {FP8: "float-quantized", NVFP4: "nvfp4-pack-quantized"}
 #: The quantization arguments of each scheme (weights, input activations) that loading relies on.
@@ -194,6 +197,7 @@ def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, dev
     pending: dict[str, dict[str, torch.Tensor]] = {}
     loaded: set[str] = set()
     for name, tensor in _tensors(weight_files(weights), device):
+        name = name.removeprefix(GENERATION_PREFIX)
         owner, _, suffix = name.rpartition(".")
         if owner in projections:
             if suffix not in expected:

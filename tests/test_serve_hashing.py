@@ -30,7 +30,7 @@ from karpo_decision.templates import BlockTemplate, JointTemplate, PreviewTempla
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
 HASH_KEYS = frozenset({"req_h", "shared_h", "state_h", "pfx_h", "img_h"})
 PRE_PR_REQUEST_LOG_KEYS = [
-    "event", "status", "questions", "tokens", "sequences", "encode_ms", "share_ms", "model_ms", "total_ms",
+    "event", "status", "questions", "tokens", "sequences", "encode_ms", "share_ms", "model_ms", "queue_ms", "total_ms",
 ]
 
 QUESTION_A = {

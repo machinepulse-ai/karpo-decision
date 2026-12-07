@@ -62,7 +62,7 @@ def test_another_rank_gets_the_plan_and_the_gpu_the_prepared_one(monkeypatch):
     monkeypatch.setattr(server.torch.cuda, "set_device", lambda device: None)
     decider = types.SimpleNamespace(prepare=lambda plan: ["prepared", *plan],
                                     decide=lambda request, plans: decided.append(plans[0]) or {})
-    channel = types.SimpleNamespace(call=lambda message: (sent.append(message[1]) or ({}, None), 0.0))
+    channel = types.SimpleNamespace(call=lambda message, ticket: (sent.append(message[1]) or ({}, None), 0.0))
     ranks = server.Ranks(server.Runner(decider, "cpu"), [channel])
     ranks.run({}, ["plan"])  # here, on slot 0
     ranks.run({}, ["plan"])  # on the other rank

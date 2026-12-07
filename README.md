@@ -86,7 +86,10 @@ tokens. Other passes run without the graphs.
 16k-32k tokens take 1.2-1.4x less time (answers move by bf16 noise).
 
 `--max-length` sets the longest sequence in tokens (default 32,768; with `--triton-attention` the limit depends on the
-checkpoint, 131,072 tokens for the 31B); a question that does not fit gets HTTP 422.
+checkpoint, 131,072 tokens for the 31B); a question that does not fit gets HTTP 422. A longer request is split into
+sequences of its questions, each with the whole state and images. `KARPO_MAX_REQUEST_TOKENS` limits the tokens of a
+request over all its sequences (unset: 120,000; `0`: no limit); a request past it gets HTTP 422 before it waits for a
+GPU. A request whose client has closed or reset the connection by the time the request gets a GPU does not run.
 
 With Docker:
 

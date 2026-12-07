@@ -6,6 +6,7 @@ import http.client
 import json
 import sys
 import threading
+import types
 
 import pytest
 
@@ -15,6 +16,10 @@ from karpo_decision.protocol import validate
 from karpo_decision.serve import server, wire
 
 zstd = pytest.importorskip("compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd")
+
+#: The sequences the fake decider plans for a question, by its key (any other: one of 7 tokens): "huge" passes the
+#: default limit on the tokens of a request by 2, "full" reaches it.
+SEQUENCES = {"huge": [60_001, 60_001], "full": [60_000, 60_000]}
 
 
 class FakeDecider:
@@ -26,13 +31,13 @@ class FakeDecider:
         if request.get("images") == ["data:image/png;base64,broken"]:
             raise OSError("cannot identify image file")
         self.seen = request
-        return ["plan"]
+        return [types.SimpleNamespace(length=n) for key in request["questions"] for n in SEQUENCES.get(key, [7])]
 
 
 class FakeRanks:
     decider = FakeDecider()
 
-    def run(self, questions, plan):
+    def run(self, questions, plan, ticket=None):
         if "undecodable" in questions:
             raise ImageError("an image does not decode: image file is truncated")
         if "crash" in questions:
@@ -41,8 +46,10 @@ class FakeRanks:
 
 
 @pytest.fixture
-def post():
-    httpd = server.Server(("127.0.0.1", 0), FakeRanks(), "test", {})
+def post(request):
+    """POSTs to a server with the default limit on a request's tokens, or the one a test passes (``indirect``)."""
+    limit = getattr(request, "param", server.DEFAULT_MAX_REQUEST_TOKENS)
+    httpd = server.Server(("127.0.0.1", 0), FakeRanks(), "test", {}, max_request_tokens=limit)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     def send(body, headers=None, data=None):
@@ -73,6 +80,35 @@ def test_a_question_too_long_answers_422(post):
     status, body = post({"state": "page", "questions": {"long": QUESTION}})
     assert status == 422
     assert "the limit is 8" in body["error"]["message"]
+
+
+def test_a_request_past_the_limit_on_its_tokens_answers_422(post):
+    status, body = post({"state": "page", "questions": {"huge": QUESTION}})
+    assert status == 422
+    assert body["error"]["message"] == ("the request needs 120002 tokens in 2 parts, each with the whole state and "
+                                        "images; the limit is 120000")
+
+
+def test_a_request_at_the_limit_on_its_tokens_runs(post):
+    assert post({"state": "page", "questions": {"full": QUESTION}})[0] == 200
+
+
+@pytest.mark.parametrize("post", [0], indirect=True)
+def test_a_limit_of_0_lets_a_request_of_any_size_run(post):
+    assert post({"state": "page", "questions": {"huge": QUESTION}})[0] == 200
+
+
+def test_the_limit_on_a_requests_tokens_comes_from_the_environment():
+    assert server.request_token_limit({}) == server.DEFAULT_MAX_REQUEST_TOKENS == 120_000
+    assert server.request_token_limit({server.MAX_REQUEST_TOKENS_ENV: " "}) == 120_000
+    assert server.request_token_limit({server.MAX_REQUEST_TOKENS_ENV: "50000"}) == 50_000
+    assert server.request_token_limit({server.MAX_REQUEST_TOKENS_ENV: "0"}) == 0
+
+
+@pytest.mark.parametrize("value", ["-1", "1e5", "12.5", "all"])
+def test_a_limit_that_is_not_a_whole_number_is_refused(value):
+    with pytest.raises(ValueError, match=server.MAX_REQUEST_TOKENS_ENV):
+        server.request_token_limit({server.MAX_REQUEST_TOKENS_ENV: value})
 
 
 def test_a_request_outside_the_contract_answers_422(post):

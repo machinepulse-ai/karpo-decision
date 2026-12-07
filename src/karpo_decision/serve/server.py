@@ -10,7 +10,9 @@ screenshot at ``state.viewport_screenshot`` and ``images`` (data URLs). A body m
 Content-Encoding (gzip, x-gzip or zstd) and is at most ``MAX_BODY_BYTES`` compressed and decompressed (413; another
 encoding 415). Rank 0 encodes each request, so one outside the contract or with a question too long for the model gets
 422, and a body, image or asset it cannot read gets 400, without reaching the other ranks; an image is read there from
-its header only, and one whose pixels then do not decode gets 400 from the rank that runs it. Every rank loads the
+its header only, and one whose pixels then do not decode gets 400 from the rank that runs it. A request split into
+sequences repeats its state and images in each: one needing more than ``KARPO_MAX_REQUEST_TOKENS`` tokens over all of
+them (default ``DEFAULT_MAX_REQUEST_TOKENS``; 0: no limit) gets 422 too, before it waits for a GPU. Every rank loads the
 checkpoint on its own GPU and runs one request at a time: with ``--nproc_per_node N``, rank 0 runs each request on the
 rank with the fewest in flight, itself included, handing the encoded sequences to that rank over a CPU (gloo) group of
 the two and getting the answers back the same way; it listens once every rank has loaded. A request's first pack gets
@@ -47,7 +49,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -73,6 +75,11 @@ gemma_graphs = graphs
 
 #: The largest body, compressed and decompressed (TypeSafe's limit).
 MAX_BODY_BYTES = 32 * 1024 * 1024
+#: The most tokens a request may run, over all its sequences: each repeats the state and images, so a request split
+#: into many can hold its GPU for minutes, past its client's timeout and those of the requests behind it. Read from
+#: ``MAX_REQUEST_TOKENS_ENV`` (0: no limit).
+MAX_REQUEST_TOKENS_ENV = "KARPO_MAX_REQUEST_TOKENS"
+DEFAULT_MAX_REQUEST_TOKENS = 120_000
 #: The screenshot warm-up: a blank page as a JPEG data URL in the state, with one question.
 SCREENSHOT_WARMUP_SIZE = (768, 480)
 SCREENSHOT_WARMUP_GREY = (200, 200, 200)
@@ -94,6 +101,17 @@ STOP = None
 
 def log(**fields: Any) -> None:
     print(json.dumps(fields), flush=True)
+
+
+def request_token_limit(environ: Mapping[str, str] = os.environ) -> int:
+    """The limit on a request's tokens: ``MAX_REQUEST_TOKENS_ENV`` as a whole number (0: no limit), or
+    ``DEFAULT_MAX_REQUEST_TOKENS`` when it is unset or blank."""
+    text = environ.get(MAX_REQUEST_TOKENS_ENV, "").strip()
+    if not text:
+        return DEFAULT_MAX_REQUEST_TOKENS
+    if not text.isdecimal():
+        raise ValueError(f"{MAX_REQUEST_TOKENS_ENV} must be a whole number of tokens (0: no limit), not {text!r}")
+    return int(text)
 
 
 def screenshot_request() -> Request:
@@ -275,8 +293,10 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 256
 
     def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
-                 hasher: RequestHasher | None = None) -> None:
+                 hasher: RequestHasher | None = None, max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS) -> None:
         self.ranks, self.name, self.info = ranks, name, info
+        #: The most tokens a request may run over all its sequences (0: no limit).
+        self.max_request_tokens = max_request_tokens
         #: Opt-in request/prefix hasher (``None`` when ``KARPO_LOG_HASH_SALT`` is unset, empty or whitespace-only).
         self.hasher: RequestHasher | None = RequestHasher.from_env() if hasher is None else hasher
         super().__init__(address, Handler)
@@ -301,11 +321,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _error(self, status: int, message: str, close: bool = False) -> None:
+    def _error(self, status: int, message: str, close: bool = False, **fields: Any) -> None:
+        """Answers ``status`` with ``message``; ``fields`` go in its log line."""
         if close:
             self.close_connection = True
         self._send(status, {"error": {"message": message}})
-        log(event="request", status=status, error=message[:200])
+        log(event="request", status=status, error=message[:200], **fields)
 
     def do_GET(self) -> None:
         if urlsplit(self.path).path == "/healthz":
@@ -352,6 +373,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001 - answer instead of dropping the connection
             log(event="request", status=500, error=type(error).__name__, stage="encode")
             return self._send(500, {"error": {"message": "the request could not be encoded"}})
+        needed, limit = sum(part.length for part in plan), self.server.max_request_tokens
+        if limit and needed > limit:  # refused before it waits for a GPU
+            parts = f" in {len(plan)} parts, each with the whole state and images" if len(plan) > 1 else ""
+            return self._error(422, f"the request needs {needed} tokens{parts}; the limit is {limit}", tokens=needed,
+                               sequences=len(plan))
         running = time.perf_counter()
         try:
             response, shared = self.server.ranks.run(request["questions"], plan)
@@ -395,6 +421,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main() -> None:
     args = arguments()
+    max_request_tokens = request_token_limit()  # before loading: a value that does not read stops the server at once
     local = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
@@ -416,9 +443,10 @@ def main() -> None:
     ranks.ready()
     info = {"ranks": world, "gpu": torch.cuda.get_device_name(device), "attention": decider.config.attention,
             "path": path_name(args.fp8, isinstance(decider.model, (gemma_graphs.Graphs, qwen_graphs.CudaGraphs))),
-            "kernels": ["triton-attention"] if args.triton_attention else [], "max_length": decider.max_length}
+            "kernels": ["triton-attention"] if args.triton_attention else [], "max_length": decider.max_length,
+            "max_request_tokens": max_request_tokens}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
-    server = Server((args.host, args.port), ranks, args.name, info)
+    server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

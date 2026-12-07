@@ -3,6 +3,7 @@ goes as a multipart/form-data part of a zstd-compressed body, the decider gets i
 reads the response. The ranks and the decider are fakes."""
 
 import threading
+import types
 
 import pytest
 
@@ -24,7 +25,7 @@ class Decider:
     def plan(self, request):
         validate(request)
         self.seen, self.resolved = request, resolve(request)
-        return ["plan"]
+        return [types.SimpleNamespace(length=600)]
 
 
 class Ranks:

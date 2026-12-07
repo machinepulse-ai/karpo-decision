@@ -4,12 +4,33 @@ build-backend = "hatchling.build"
 
 [project]
 name = "karpo-decision"
-version = "0.1.0"
+version = "0.2.0"
 description = "Karpo's decision model, inference: typed System One decisions read out of a Gemma 4 or Qwen3.5 backbone"
 readme = "README.md"
+authors = [{ name = "MachinePulse Pte. Ltd." }]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = [
+    "decision-model",
+    "system-one",
+    "inference",
+    "gemma",
+    "qwen",
+    "mlx",
+    "pytorch",
+]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
     "torch>=2.14",          # torch.nn.attention.varlen with window_size and enable_gqa
     "transformers>=5.17",   # Gemma 4 (gemma4, gemma4_unified) and Qwen3.5 (qwen3_5) backbones
@@ -19,6 +40,11 @@ dependencies = [
     "pybase64>=1.4",        # images in data URLs and assets
     "backports.zstd>=1.0; python_version < '3.14'",  # zstd request bodies (serve.wire), standard from Python 3.14
 ]
+
+[project.urls]
+Homepage = "https://github.com/machinepulse-ai/karpo-decision"
+Repository = "https://github.com/machinepulse-ai/karpo-decision"
+Issues = "https://github.com/machinepulse-ai/karpo-decision/issues"
 
 [project.optional-dependencies]
 # Qwen3.5 checkpoints: the linear-attention kernels.
@@ -33,6 +59,9 @@ dev = ["pytest>=8", "ruff>=0.8", "typesafe-sdk[zstd]>=0.7.5"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/karpo_decision"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src/karpo_decision", "LICENSE", "README.md", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

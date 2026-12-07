@@ -29,22 +29,35 @@ Models:
 ## Install
 
 ```bash
-pip install "karpo-decision @ git+https://github.com/machinepulse-ai/karpo-decision"
+pip install karpo-decision
 ```
 
-The Qwen3.5 checkpoints need the `qwen` extra:
+Optional extras:
+
+- Qwen3.5 checkpoints (linear-attention kernels):
+
+  ```bash
+  pip install "karpo-decision[qwen]"
+  ```
+
+- Apple Silicon Macs (native MLX backend for Gemma 4 12B and 31B, text and images, BF16 or 8-bit/4-bit quantization):
+
+  ```bash
+  pip install "karpo-decision[mlx]"
+  ```
+
+- Blackwell GPUs (faster attention kernels for Gemma):
+
+  ```bash
+  pip install "karpo-decision[blackwell]"
+  ```
+
+With `uv`, replace `pip install` with `uv pip install` (or `uv add karpo-decision`).
+
+To install the latest development version from `main` instead of PyPI:
 
 ```bash
-pip install "karpo-decision[qwen] @ git+https://github.com/machinepulse-ai/karpo-decision"
-```
-
-On Blackwell GPUs, the `blackwell` extra adds faster attention kernels for Gemma.
-
-On Apple Silicon Macs, the `mlx` extra adds the native MLX backend for Gemma 4 12B and 31B (text and images, BF16 or
-8-bit/4-bit quantization):
-
-```bash
-pip install "karpo-decision[mlx] @ git+https://github.com/machinepulse-ai/karpo-decision"
+pip install "karpo-decision @ git+https://github.com/machinepulse-ai/karpo-decision.git"
 ```
 
 ## Use

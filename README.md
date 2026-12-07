@@ -165,6 +165,36 @@ at a time on one GPU, over 2,215 Decision Index requests:
 On the Qwen3.5 checkpoints kernels compile on first use: in a first pass over these requests the mean latency was up
 to 2.7x higher.
 
+### Pre-quantized checkpoints (FP8, NVFP4)
+
+`karpo_decision.quantize` writes a copy of a Gemma 4 checkpoint (31B, 12B) whose text decoder projections are stored
+in FP8 or NVFP4; the vision tower, token embeddings, norms and the float32 readout stay as they are. The copy is a
+standard [compressed-tensors](https://github.com/neuralmagic/compressed-tensors) checkpoint (`quantization_config` in
+`config.json`, the format llm-compressor writes). `Decider.from_pretrained`, the server and the Decision Index engine
+read the scheme from the checkpoint and load the quantized projections straight onto the GPU, without a flag:
+
+```bash
+python -m karpo_decision.quantize path/to/karpo-decision-31B path/to/karpo-decision-31B-FP8 --scheme fp8
+python -m karpo_decision.quantize path/to/karpo-decision-31B path/to/karpo-decision-31B-NVFP4 --scheme nvfp4 \
+    --calibration requests.jsonl
+torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkpoint path/to/karpo-decision-31B-NVFP4
+```
+
+- `fp8`: e4m3 weights with one scale per output row, activations scaled per row as they arrive: the projections
+  `--fp8` makes at load, so a pre-quantized FP8 checkpoint answers as `--fp8` does (same weights and scales, bit for
+  bit). It needs a GPU with FP8 tensor cores (compute capability 8.9 or later) and refuses to load elsewhere.
+- `nvfp4`: W4A4, weights and activations in FP4 (e2m1) groups of 16 with e4m3 group scales and a float32 scale per
+  tensor; weights rounded to nearest (no GPTQ). The activations' per-tensor scales are calibrated on requests like the
+  ones the model will answer (`--calibration`: one System One request body per line, or `{"request": body}`), read
+  the way the server reads them. On Blackwell (compute capability 10.x or 12.x) the projections run as FP4 GEMMs
+  (PyTorch's `scaled_mm`, cuBLASLt); elsewhere (other GPUs, CPU, Apple Silicon's MPS) they are emulated with the same
+  4-bit values: the weights stay packed and are expanded one projection at a call, so they take about the same
+  memory, at a fraction of the speed, with answers within accumulation noise of Blackwell's.
+
+`--fp8` is refused for a pre-quantized checkpoint, and so is `backend="mlx"`; `--graphs` and `--triton-attention` run
+on top of either scheme. `GET /healthz` gives the path (`fp8`, `nvfp4`, with `-graphs` when captured), the stored
+`weights` (`bf16`, `fp8` or `nvfp4`) and, for NVFP4, the GEMM in `kernels` (`fp4-gemm` or `fp4-emulated`).
+
 ## TypeSafe System One compatibility
 
 The server reads requests the way TypeSafe's System One API takes them, those of its Python SDK (`typesafe-sdk`)
@@ -195,7 +225,7 @@ python -m decision_index run --engine karpo_decision.serve.engine:DecisionIndexE
     --option checkpoint=<checkpoint dir> --out runs/karpo-decision-31B
 ```
 
-`--option fp8=true` is `--fp8`.
+`--option fp8=true` is `--fp8` (refused for a pre-quantized checkpoint, which runs its own FP8 or NVFP4 path).
 `--option triton_attention=true` is `--triton-attention`.
 `--option graphs=true` is `--graphs`.
 `--option image_root=<dir>` is the directory the vision suite's image references are relative to.
@@ -210,12 +240,15 @@ src/karpo_decision/
   templates.py blocks.py   how a request becomes text: one sequence (Qwen) or a shared block and branches (Gemma)
   encoding.py              tokens, segments and plans of a request
   checkpoint.py            a decision checkpoint on disk: config, processor, backbone, readout
+  prequantized.py          checkpoints stored in FP8 or NVFP4: detection and loading
+  quantize.py              writing an FP8 or NVFP4 copy of a checkpoint (calibration included)
   decider.py               answering: encode, pack, one forward pass per pack, read out
   views.py                 other readings of a request (single, reversed) and how their answers join
   model/ families/         the packed forward pass and the readout; the Gemma 4 and Qwen3.5 backbones (families/)
   backends/mlx/            native Apple Silicon MLX backend for Gemma 4 12B/31B (text + images, BF16 / 8-bit / 4-bit)
-  serve/                   the HTTP server and its request bodies, the Decision Index kit's engine, the FP8
-                           projections and the CUDA graphs
+  serve/                   the HTTP server and its request bodies, the Decision Index kit's engine, the FP8 and
+                           NVFP4 projections and the CUDA graphs
+benchmarks/                comparing Decision Index runs, serving latency and throughput, memory limits
 ```
 
 ## Tests

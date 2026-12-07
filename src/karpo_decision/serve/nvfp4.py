@@ -4,11 +4,11 @@ one float32 scale per tensor; each activation row quantized the same way as it a
 calibrated offline. An activation read by several projections is quantized once, in the fused op that produces it
 (``norm``, ``mlp``), as in ``serve.fp8``.
 
-On Blackwell (sm_100, sm_120) the product is one FP4 GEMM (cuBLASLt through ``torch.nn.functional.scaled_mm``, float32
-accumulation, the two per-tensor scales applied in its epilogue, bf16 out). Elsewhere it is emulated with the same
-quantized values: the 4-bit weights stay in memory and are expanded per call, the activation is quantized as on
-Blackwell, and the product runs in bf16 (exact products, float32 accumulation), so answers stay within accumulation
-noise of the native path at about the same weight memory, more slowly.
+On Blackwell (sm_100, sm_120) the product is one FP4 GEMM (cuBLASLt, through the op behind PyTorch's
+``torch.nn.functional.scaled_mm``: float32 accumulation, the two per-tensor scales applied in its epilogue, bf16 out).
+Elsewhere it is emulated with the same quantized values: the 4-bit weights stay in memory and are expanded per call,
+the activation is quantized as on Blackwell, and the product runs in bf16 (exact products, float32 accumulation), so
+answers stay within accumulation noise of the native path at about the same weight memory, more slowly.
 
 Scales follow compressed-tensors: a tensor's ``global_scale`` is 448 * 6 / its absolute maximum, a group's e4m3 scale
 is ``global_scale`` * its absolute maximum / 6, and a value is ``code * scale / global_scale``.
@@ -33,9 +33,8 @@ except ImportError:  # pragma: no cover - macOS and CPU-only builds
 
 E4M3 = torch.float8_e4m3fn
 E4M3_MAX = torch.finfo(E4M3).max
-#: The largest e2m1 magnitude, and every e2m1 magnitude by its 3-bit code.
+#: The largest e2m1 magnitude (the magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4, 6 by their 3-bit codes).
 FP4_MAX = 6.0
-E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 #: Inputs per e4m3 scale.
 GROUP = 16
 #: The 4-bit code's sign bit.
@@ -253,7 +252,7 @@ class Quantized:
 
 def native(device: torch.device) -> bool:
     """Whether ``device`` runs the FP4 GEMM: a Blackwell GPU and a PyTorch with two-level-scaled NVFP4 ``scaled_mm``."""
-    if device.type != "cuda" or not hasattr(F, "scaled_mm") or not hasattr(torch, "float4_e2m1fn_x2"):
+    if device.type != "cuda" or not RECIPE or not hasattr(torch, "_scaled_mm_v2"):
         return False
     return torch.cuda.get_device_capability(device)[0] in FP4_MAJORS
 

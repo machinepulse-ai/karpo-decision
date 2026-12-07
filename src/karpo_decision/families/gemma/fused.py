@@ -78,19 +78,32 @@ rms_norm, add_norm, add_scale, gelu_mul, rope, _fused_norm_rope = map(
     _on_gpu, (_rms_norm, _add_norm, _add_scale, _gelu_mul, _rope, _norm_rope))
 
 
+#: Attribute names holding epsilon on ``Gemma4RMSNorm`` across Transformers versions (``variance_epsilon`` in >=5.25).
+RMS_NORM_EPS_ATTRS = ("variance_epsilon", "eps")
+
+
+def norm_eps(module: Any) -> float:
+    """Return the epsilon of a ``Gemma4RMSNorm`` module across Transformers versions."""
+    for attr in RMS_NORM_EPS_ATTRS:
+        eps = getattr(module, attr, None)
+        if eps is not None:
+            return eps
+    raise AttributeError(f"{type(module).__name__!r} object has no RMSNorm epsilon attribute {RMS_NORM_EPS_ATTRS}")
+
+
 def norm(module: Any, x: torch.Tensor) -> torch.Tensor:
     """A ``Gemma4RMSNorm`` module applied to ``x``."""
-    return rms_norm(x, module.weight if module.with_scale else None, module.eps)
+    return rms_norm(x, module.weight if module.with_scale else None, norm_eps(module))
 
 
 def norm_rope(module: Any, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """``rope(norm(module, x), cos, sin)`` in one kernel (a query's or key's norm and rotation)."""
-    return _fused_norm_rope(x, module.weight if module.with_scale else None, module.eps, cos, sin)
+    return _fused_norm_rope(x, module.weight if module.with_scale else None, norm_eps(module), cos, sin)
 
 
 def residual_norm(h: torch.Tensor, module: Any, x: torch.Tensor) -> torch.Tensor:
     """``h + module(x)`` for a ``Gemma4RMSNorm`` module."""
-    return add_norm(h, x, module.weight if module.with_scale else None, module.eps)
+    return add_norm(h, x, module.weight if module.with_scale else None, norm_eps(module))
 
 
 def mlp(module: Any, x: torch.Tensor) -> torch.Tensor:

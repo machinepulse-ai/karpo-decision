@@ -72,7 +72,7 @@ gelu_mul_e4m3 = fused._on_gpu(_gelu_mul_e4m3, emulate_precision_casts=True)
 def norm(module: Any, x: torch.Tensor) -> Quantized:
     """A ``Gemma4RMSNorm`` applied to ``x`` and its rows quantized, in one kernel."""
     weight = module.weight if module.with_scale else None
-    values, scale = norm_e4m3(x, weight, module.eps)
+    values, scale = norm_e4m3(x, weight, fused.norm_eps(module))
     return Quantized(values, scale, x.shape, x.dtype)
 
 

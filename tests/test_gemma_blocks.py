@@ -361,3 +361,22 @@ def test_non_cuda_fallbacks_match_cpu_on_mps(monkeypatch):
                                                                                              torch.device("cpu")))
             got_m = gp.Packed(types.SimpleNamespace(language_model=lm_mps), attention)(pack(seqs, None, mps))
             torch.testing.assert_close(got_m.cpu(), want_m, atol=1e-4, rtol=1e-4)
+
+
+def test_gemma_norm_eps_supports_variance_epsilon_and_legacy_eps():
+    """Gemma fused and FP8 norm helpers accept both ``variance_epsilon`` (Transformers >=5.25) and ``eps``."""
+    from karpo_decision.families.gemma import fused
+    from karpo_decision.serve import fp8
+
+    x = torch.randn(1, 4, 8)
+    weight = torch.ones(8)
+    legacy = types.SimpleNamespace(weight=weight, with_scale=True, eps=1e-5)
+    modern = types.SimpleNamespace(weight=weight, with_scale=True, variance_epsilon=1e-5)
+    assert fused.norm_eps(legacy) == 1e-5
+    assert fused.norm_eps(modern) == 1e-5
+    torch.testing.assert_close(fused.norm(legacy, x), fused.norm(modern, x))
+    q_legacy, q_modern = fp8.norm(legacy, x), fp8.norm(modern, x)
+    assert torch.equal(q_legacy.values.view(torch.uint8), q_modern.values.view(torch.uint8))
+    assert torch.equal(q_legacy.scale, q_modern.scale)
+    with pytest.raises(AttributeError, match="RMSNorm epsilon"):
+        fused.norm_eps(types.SimpleNamespace(weight=weight, with_scale=True))

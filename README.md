@@ -40,6 +40,13 @@ pip install "karpo-decision[qwen] @ git+https://github.com/machinepulse-ai/karpo
 
 On Blackwell GPUs, the `blackwell` extra adds faster attention kernels for Gemma.
 
+On Apple Silicon Macs, the `mlx` extra adds the native MLX backend for Gemma 4 12B and 31B (text and images, BF16 or
+8-bit/4-bit quantization):
+
+```bash
+pip install "karpo-decision[mlx] @ git+https://github.com/machinepulse-ai/karpo-decision"
+```
+
 ## Use
 
 ```python
@@ -63,6 +70,25 @@ Every checkpoint also reads images: a screenshot at `state.viewport_screenshot`,
 `data:image/...` URL, and more at `images` (data URLs; in Python also PIL images or file paths). The Gemma checkpoints
 also read images placed where the state or a question refers to them (see TypeSafe System One compatibility); each of
 their images takes up to 560 tokens of `--max-length` plus a few markers.
+
+### Apple Silicon (MLX)
+
+On Apple Silicon, pass `backend="mlx"` to `Decider.from_pretrained` for Gemma 4 checkpoints (`karpo-decision-12B` and
+`karpo-decision-31B`, text and images):
+
+```python
+# Direct BF16 load, or on-the-fly 8-bit / 4-bit quantization of decoder projections (vision/embeddings/readout stay unquantized)
+decider = Decider.from_pretrained(checkpoint_dir, backend="mlx", quantize_bits=4)
+```
+
+To pre-quantize a checkpoint offline for faster startup and lower disk usage:
+
+```bash
+python -m karpo_decision.backends.mlx.convert path/to/karpo-decision-31B path/to/karpo-decision-31B-mlx-4bit --bits 4
+```
+
+Pre-quantized MLX directories are auto-detected by `Decider.from_pretrained(mlx_dir, backend="mlx")`. Serving over HTTP
+runs single-process with `python -m karpo_decision.serve.server --checkpoint <dir> --backend mlx [--quantize-bits 4]`.
 
 ## Serving
 
@@ -161,6 +187,7 @@ src/karpo_decision/
   decider.py               answering: encode, pack, one forward pass per pack, read out
   views.py                 other readings of a request (single, reversed) and how their answers join
   model/ families/         the packed forward pass and the readout; the Gemma 4 and Qwen3.5 backbones (families/)
+  backends/mlx/            native Apple Silicon MLX backend for Gemma 4 12B/31B (text + images, BF16 / 8-bit / 4-bit)
   serve/                   the HTTP server and its request bodies, the Decision Index kit's engine, the FP8
                            projections and the CUDA graphs
 ```

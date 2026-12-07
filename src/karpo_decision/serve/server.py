@@ -57,7 +57,7 @@ import torch.distributed as dist
 
 from ..assets import AssetError
 from ..config import DecisionConfig
-from ..decider import DEFAULT_MAX_LENGTH, Decider
+from ..decider import BACKENDS, DEFAULT_MAX_LENGTH, MLX_GROUP_SIZES, MLX_QUANTIZE_BITS, Decider
 from ..encoding import Encoded, ImageError, LengthError
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
@@ -118,16 +118,25 @@ def warmup_request(checkpoint: str) -> Request:
     return screenshot_request()
 
 
-def load_decider(checkpoint: str, device: torch.device, max_length: int = DEFAULT_MAX_LENGTH,
-                 fp8: bool = False, triton_attention: bool = False, graphs: bool = False) -> tuple[Decider, Request]:
+def load_decider(checkpoint: str, device: torch.device | str | None, max_length: int = DEFAULT_MAX_LENGTH,
+                 fp8: bool = False, triton_attention: bool = False, graphs: bool = False,
+                 backend: str = "torch", quantize_bits: int | None = None,
+                 group_size: int | None = None) -> tuple[Decider, Request]:
     """The ``Decider``, reading sequences of up to ``max_length`` tokens, and the request that warms it up, on one
-    GPU. ``fp8``: the decoder projections in FP8. ``triton_attention``: the global layers' attention in one Triton
-    kernel (``families.gemma.triton_attention``). ``graphs``: CUDA graphs captured last, on the FP8 projections with
-    ``fp8``, where they apply (Gemma: single-question text-only requests up to the graphs' limit, not with the
-    ``blackwell`` extra's kernels; Qwen3.5: any request read as one sequence, several questions or a screenshot
-    included, up to min(``max_length``, 65,536) tokens, captured after compiling the layers, minutes); other passes
-    run without the graphs. A path the backbone does not run is refused before loading (``serve.paths``)."""
-    require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs)
+    GPU (or Apple Silicon with ``backend="mlx"``). ``fp8``: the decoder projections in FP8. ``triton_attention``: the
+    global layers' attention in one Triton kernel (``families.gemma.triton_attention``). ``graphs``: CUDA graphs
+    captured last, on the FP8 projections with ``fp8``, where they apply (Gemma: single-question text-only requests up
+    to the graphs' limit, not with the ``blackwell`` extra's kernels; Qwen3.5: any request read as one sequence,
+    several questions or a screenshot included, up to min(``max_length``, 65,536) tokens, captured after compiling the
+    layers, minutes); other passes run without the graphs. A path the backbone or backend does not run is refused
+    before loading (``serve.paths``)."""
+    require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs, backend=backend)
+    if backend == "mlx":
+        decider = Decider.from_pretrained(checkpoint, device=device or "mlx", max_length=max_length, backend=backend,
+                                          quantize_bits=quantize_bits, group_size=group_size)
+        return decider, warmup_request(checkpoint)
+    if quantize_bits is not None or group_size is not None:
+        raise ValueError("quantize_bits and group_size are only supported for backend='mlx'")
     qwen = backbone_type(checkpoint) == QWEN
     decider = Decider.from_pretrained(checkpoint, device=device, max_length=max_length)
     if fp8:
@@ -176,7 +185,8 @@ class Runner:
         with self.ahead:
             prepared = self.decider.prepare(plan)
             with self.lock:
-                torch.cuda.set_device(self.device)
+                if self.device is not None and str(self.device).startswith("cuda"):
+                    torch.cuda.set_device(self.device)
                 return self.decider.decide({"state": None, "questions": questions}, plans=[prepared])
 
 
@@ -388,6 +398,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--graphs", action="store_true", help="CUDA graphs captured at startup")
     parser.add_argument("--triton-attention", action="store_true",
                         help="the global layers' attention in one Triton kernel (sm_120)")
+    parser.add_argument("--backend", choices=BACKENDS, default="torch",
+                        help="inference backend (torch or mlx on Apple Silicon)")
+    parser.add_argument("--quantize-bits", type=int, choices=MLX_QUANTIZE_BITS, default=None,
+                        help="on-the-fly quantization bit width for --backend mlx (4 or 8)")
+    parser.add_argument("--group-size", type=int, choices=MLX_GROUP_SIZES, default=None,
+                        help="quantization group size for --backend mlx (default: 64)")
     parser.add_argument("--max-length", type=positive, default=DEFAULT_MAX_LENGTH,
                         help="the longest sequence in tokens")
     return parser.parse_args(argv)
@@ -395,6 +411,28 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main() -> None:
     args = arguments()
+    if args.backend == "mlx":
+        started = time.time()
+        decider, warmup = load_decider(args.checkpoint, None, args.max_length, fp8=args.fp8,
+                                       triton_attention=args.triton_attention, graphs=args.graphs,
+                                       backend="mlx", quantize_bits=args.quantize_bits, group_size=args.group_size)
+        loaded = time.time()
+        decider.decide(warmup)
+        ranks = Ranks(Runner(decider, None), [])
+        info = {"ranks": 1, "backend": "mlx", "attention": decider.config.attention,
+                "path": path_name(False, False), "kernels": [], "max_length": decider.max_length}
+        log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
+        server = Server((args.host, args.port), ranks, args.name, info)
+        stop = threading.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stop.set())
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log(event="listening", host=args.host, port=args.port, model=args.name)
+        stop.wait()
+        server.shutdown()
+        server.server_close()
+        return
+
     local = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)

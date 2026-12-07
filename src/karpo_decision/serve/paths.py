@@ -13,6 +13,10 @@ from ..families import model_type
 FP8, GRAPHS, TRITON_ATTENTION = "fp8", "graphs", "triton_attention"
 #: The names of the paths a server runs, by FP8 and graphs.
 PLAIN_PATH, GRAPHS_PATH, FP8_PATH, FP8_GRAPHS_PATH = "plain", "graphs", "fp8", "fp8-graphs"
+#: Supported inference backends.
+BACKENDS = ("torch", "mlx")
+#: Backbone ``model_type`` values supported by ``backend="mlx"``.
+MLX_MODELS = frozenset({"gemma4", "gemma4_unified"})
 
 GEMMA_PATHS = frozenset({FP8, GRAPHS, TRITON_ATTENTION})
 PATHS: dict[str, frozenset[str]] = {
@@ -29,10 +33,19 @@ def backbone_type(checkpoint: str | Path) -> str:
 
 
 def require(checkpoint: str | Path, fp8: bool = False, triton_attention: bool = False,
-            graphs: bool = False) -> frozenset[str]:
+            graphs: bool = False, backend: str = "torch") -> frozenset[str]:
     """The opt-in paths of the checkpoint's backbone; ValueError when ``fp8``, ``triton_attention`` or ``graphs`` is
-    asked of a backbone that does not run it."""
+    asked of a backbone or backend that does not run it."""
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     name = backbone_type(checkpoint)
+    if backend == "mlx":
+        for path, asked in ((FP8, fp8), (TRITON_ATTENTION, triton_attention), (GRAPHS, graphs)):
+            if asked:
+                raise ValueError(f"{path} is not supported for backend='mlx'")
+        if name not in MLX_MODELS:
+            raise ValueError(f"backend='mlx' is not supported for {name} checkpoints")
+        return frozenset()
     supported = PATHS.get(name, frozenset())
     for path, asked in ((FP8, fp8), (TRITON_ATTENTION, triton_attention), (GRAPHS, graphs)):
         if asked and path not in supported:

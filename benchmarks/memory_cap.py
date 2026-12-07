@@ -20,6 +20,14 @@ from karpo_decision.decider import Decider
 from karpo_decision.serve.graphs import WARMUP_REQUEST
 
 GIB = 2**30
+DEFAULT_BUDGET_GIB = 24.0
+#: The shortest and longest requests searched, in words (about a token each), and the decider's limits while searching.
+SHORTEST, LONGEST = 1024, 131_072
+#: A request between the warm-up and the cap, to load the kernels of a longer pass.
+WARM_TOKENS = 2048
+#: The search stops when the fitting and failing lengths are this close.
+RESOLUTION = 256
+CUDA = "cuda"
 WORDS = ("the", "order", "ships", "late", "because", "the", "courier", "lost", "the", "parcel", "and", "the",
          "customer", "wants", "a", "refund", "for", "the", "broken", "blender", "bought", "last", "month")
 
@@ -55,16 +63,16 @@ def fits(decider: Decider, req: dict) -> tuple[bool, int]:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("checkpoint")
-    parser.add_argument("--budget-gib", type=float, default=24.0)
-    parser.add_argument("--max-length", type=int, default=131_072)
-    parser.add_argument("--token-budget", type=int, default=131_072)
-    parser.add_argument("--low", type=int, default=1024)
-    parser.add_argument("--high", type=int, default=131_072)
+    parser.add_argument("--budget-gib", type=float, default=DEFAULT_BUDGET_GIB)
+    parser.add_argument("--max-length", type=int, default=LONGEST)
+    parser.add_argument("--token-budget", type=int, default=LONGEST)
+    parser.add_argument("--low", type=int, default=SHORTEST)
+    parser.add_argument("--high", type=int, default=LONGEST)
     args = parser.parse_args(argv)
-    decider = Decider.from_pretrained(args.checkpoint, device="cuda", max_length=args.max_length,
+    decider = Decider.from_pretrained(args.checkpoint, device=CUDA, max_length=args.max_length,
                                       token_budget=args.token_budget)
     decider.decide(WARMUP_REQUEST)
-    decider.decide(request(2048))
+    decider.decide(request(WARM_TOKENS))
     torch.cuda.synchronize()
     weights = torch.cuda.memory_allocated()
     overhead = outside_allocator()
@@ -77,7 +85,7 @@ def main(argv: list[str] | None = None) -> None:
     if not ok:
         raise SystemExit(f"a {low}-token request does not fit {args.budget_gib} GiB")
     best = {"tokens": tokens_of(decider, request(low)), "peak_reserved_gib": peak / GIB}
-    while high - low > 256:
+    while high - low > RESOLUTION:
         middle = (low + high) // 2
         req = request(middle)
         ok, peak = fits(decider, req)

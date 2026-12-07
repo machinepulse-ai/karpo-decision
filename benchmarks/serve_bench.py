@@ -25,18 +25,31 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from karpo_decision.serve import wire
+from karpo_decision.serve.server import JSON_TYPE, SYSTEM_ONE_PATH, TIMING_HEADER
+
+#: The server's default address (``serve.server``'s ``--host`` and ``--port``).
+DEFAULT_URL = "http://127.0.0.1:18440"
+DEFAULT_WARMUP, DEFAULT_TIMEOUT_S = 8, 600.0
+#: The body of a line holding more than the body, and the field that marks a Decision Index row.
+REQUEST_KEY, ROW_KEY = "request", "_evaluation"
+#: The tail percentile reported.
+TAIL = 0.95
+OK = 200
+ENCODING = "utf-8"
+
 
 def bodies(path: Path, limit: int | None) -> list[bytes]:
     opener = gzip.open if path.suffix == ".gz" else open
     out = []
-    with opener(path, "rt", encoding="utf-8") as lines:
+    with opener(path, "rt", encoding=ENCODING) as lines:
         for line in lines:
             if not line.strip():
                 continue
             item = json.loads(line)
-            if "request" in item:
-                item = item["request"]
-            elif "_evaluation" in item:
+            if REQUEST_KEY in item:
+                item = item[REQUEST_KEY]
+            elif ROW_KEY in item:
                 item = {"state": item["state"], "questions": item["questions"]}
             out.append(json.dumps(item).encode())
             if limit and len(out) >= limit:
@@ -59,7 +72,7 @@ def summary(values: list[float]) -> dict[str, float]:
         return {}
     ordered = sorted(values)
     return {"median": round(statistics.median(ordered), 1), "mean": round(statistics.mean(ordered), 1),
-            "p95": round(ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))], 1)}
+            "p95": round(ordered[min(len(ordered) - 1, int(TAIL * len(ordered)))], 1)}
 
 
 def run(url: str, payloads: list[bytes], concurrency: int, timeout: float) -> list[dict[str, Any]]:
@@ -77,17 +90,17 @@ def run(url: str, payloads: list[bytes], concurrency: int, timeout: float) -> li
                 index, body = queue.pop(0)
             start = time.perf_counter()
             try:
-                connection.request("POST", "/v1/systemone", body, {"Content-Type": "application/json"})
+                connection.request("POST", SYSTEM_ONE_PATH, body, {wire.CONTENT_TYPE: JSON_TYPE})
                 response = connection.getresponse()
                 data = response.read()
-                status, header = response.status, response.getheader("Server-Timing")
+                status, header = response.status, response.getheader(TIMING_HEADER)
             except (OSError, http.client.HTTPException) as error:
                 connection.close()
                 connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
                 status, header, data = type(error).__name__, None, b"{}"
             client_ms = (time.perf_counter() - start) * 1000
             tokens = None
-            if status == 200:
+            if status == OK:
                 tokens = json.loads(data).get("usage", {}).get("input_tokens")
             records[index] = {"status": status, "client_ms": client_ms, "tokens": tokens, **timing(header)}
         connection.close()
@@ -103,12 +116,12 @@ def run(url: str, payloads: list[bytes], concurrency: int, timeout: float) -> li
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--url", default="http://127.0.0.1:18440")
+    parser.add_argument("--url", default=DEFAULT_URL)
     parser.add_argument("--requests", type=Path, required=True)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--limit", type=int, help="send at most this many requests")
-    parser.add_argument("--warmup", type=int, default=8, help="requests sent first and not counted")
-    parser.add_argument("--timeout", type=float, default=600.0, help="seconds per request")
+    parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP, help="requests sent first and not counted")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds per request")
     parser.add_argument("--json", type=Path, help="write the summary and every request's record here")
     args = parser.parse_args(argv)
     payloads = bodies(args.requests, args.limit)
@@ -116,7 +129,7 @@ def main(argv: list[str] | None = None) -> None:
     start = time.perf_counter()
     records = run(args.url, payloads, args.concurrency, args.timeout)
     wall = time.perf_counter() - start
-    ok = [r for r in records if r["status"] == 200]
+    ok = [r for r in records if r["status"] == OK]
     statuses: dict[str, int] = {}
     for r in records:
         statuses[str(r["status"])] = statuses.get(str(r["status"]), 0) + 1

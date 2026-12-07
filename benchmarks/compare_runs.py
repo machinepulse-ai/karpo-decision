@@ -27,22 +27,27 @@ from typing import Any
 
 AREAS = ("knowledge", "language", "retrieval", "tools", "arts")
 SEED = 20261207
+DEFAULT_SAMPLES = 20
+RESULTS, RESULTS_GZ, SCORES = "results.jsonl", "results.jsonl.gz", "scores.json"
+#: The status of an answered request, and the noul probability at which a field reads as true.
+OK, NOUL_THRESHOLD = "ok", 0.5
+ENCODING = "utf-8"
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8") as lines:
+    with opener(path, "rt", encoding=ENCODING) as lines:
         return [json.loads(line) for line in lines if line.strip()]
 
 
 def results(run: Path) -> dict[tuple[str, str], dict[str, Any]]:
     """A run's last result per (run_id, payload hash): a resumed run appends retries after errors."""
-    path = run / "results.jsonl" if (run / "results.jsonl").exists() else run / "results.jsonl.gz"
+    path = run / RESULTS if (run / RESULTS).exists() else run / RESULTS_GZ
     return {(row["run_id"], row.get("payload_sha256", "")): row for row in read_jsonl(path)}
 
 
 def scores(run: Path) -> dict[str, Any] | None:
-    path = run / "scores.json"
+    path = run / SCORES
     if not path.exists():
         return None
     s = json.loads(path.read_text())
@@ -55,7 +60,7 @@ def scores(run: Path) -> dict[str, Any] | None:
 def top(answer: dict[str, Any]) -> Any:
     """A field's top answer: the chosen option, or whether p(true) >= 0.5."""
     if answer.get("type") == "noul":
-        return answer["noul"] >= 0.5
+        return answer["noul"] >= NOUL_THRESHOLD
     return answer.get("choice")
 
 
@@ -84,7 +89,7 @@ def compare(reference: dict, candidate: dict, golds: dict, samples: int) -> dict
     turned = collections.Counter()
     for key in sorted(reference.keys() | candidate.keys()):
         a, b = reference.get(key), candidate.get(key)
-        ok_a, ok_b = bool(a and a["status"] == "ok"), bool(b and b["status"] == "ok")
+        ok_a, ok_b = bool(a and a["status"] == OK), bool(b and b["status"] == OK)
         if ok_a and ok_b:
             status["both_answered"] += 1
         elif ok_a or ok_b:
@@ -178,7 +183,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--reference", type=named, required=True, help="name=run_directory")
     parser.add_argument("--candidate", type=named, action="append", required=True, help="name=run_directory")
     parser.add_argument("--suite-dir", type=Path, help="the suite's rows, for the gold answers of flips")
-    parser.add_argument("--samples", type=int, default=20, help="flips to list per candidate")
+    parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES, help="flips to list per candidate")
     parser.add_argument("--json", type=Path, help="write everything here")
     args = parser.parse_args(argv)
     golds = golds_of(args.suite_dir)

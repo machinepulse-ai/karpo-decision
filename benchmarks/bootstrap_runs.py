@@ -27,6 +27,9 @@ from decision_index.scoring.report import benchmark_summary, load_results
 from decision_index.suite.io import Suite
 
 DEFAULT_SEED = 20261207
+DEFAULT_REPLICATES = 2000
+#: The percentile interval reported: the replicates' 2.5th and 97.5th percentiles.
+CI_LOW, CI_HIGH = 0.025, 0.975
 #: Result fields the scorer reads.
 KEPT = ("run_id", "catalog_id", "status", "response", "total_wall_ms")
 
@@ -107,7 +110,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--edition", default=None)
     parser.add_argument("--run", type=named, action="append", required=True, help="name=results.jsonl")
     parser.add_argument("--pair", action="append", required=True, help="candidate-reference, e.g. nvfp4-fp8")
-    parser.add_argument("--replicates", type=int, default=2000)
+    parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--workers", type=int, default=max(1, multiprocessing.cpu_count() - 2))
     parser.add_argument("--json", type=Path)
@@ -131,8 +134,8 @@ def main(argv: list[str] | None = None) -> None:
             diffs = sorted(rep[a][key] - rep[b][key] for rep in replicates)
             stats[key] = {"difference": round(full[a][key] - full[b][key], 4),
                           "se": round(statistics.stdev(diffs), 4),
-                          "ci95": [round(diffs[int(0.025 * (len(diffs) - 1))], 4),
-                                   round(diffs[int(0.975 * (len(diffs) - 1))], 4)]}
+                          "ci95": [round(diffs[int(CI_LOW * (len(diffs) - 1))], 4),
+                                   round(diffs[int(CI_HIGH * (len(diffs) - 1))], 4)]}
         report["pairs"][f"{a}-{b}"] = stats
     print(json.dumps(report, indent=1))
     if args.json:

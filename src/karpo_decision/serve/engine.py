@@ -39,7 +39,7 @@ from ..encoding import ImageError, LengthError, PlacementError, TextOnlyError
 from ..families.gemma import vision
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
-from ..prequantized import kernels
+from ..prequantized import BF16, kernels
 from ..protocol import RequestError
 from ..views import VIEWS, joined, views
 from . import graphs, qwen_fp8, qwen_graphs
@@ -97,7 +97,7 @@ class DecisionIndexEngine(Engine):
         self.vision = getattr(decider.encoder.processor, "vision", None)
         quantization = getattr(decider, "quantization", None)
         self.path = path_name(fp8, bool(captured), quantization)
-        self.weights = quantization or "bf16"
+        self.weights = quantization or BF16
         self.kernels = (["triton-attention"] if triton_attention else []) + (kernels(decider.ckpt.backbone)
                                                                              if quantization else [])
         images = None

@@ -78,7 +78,7 @@ from ..decider import (
 from ..encoding import Encoded, ImageError, LengthError
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
-from ..prequantized import kernels
+from ..prequantized import BF16, kernels
 from ..protocol import ASSETS, IMAGE_DATA_URL, IMAGE_URL, VIEWPORT_SCREENSHOT, Request, RequestError, images_of
 from ..templates import BLOCKS, template
 from . import graphs, qwen_fp8, qwen_graphs, wire
@@ -89,6 +89,8 @@ from .paths import backbone_type, path_name, require
 #: ``graphs`` is also an option of ``load_decider``, which would hide the module there.
 gemma_graphs = graphs
 
+#: The System One route, the header with a request's times, and the type of every body the server answers.
+SYSTEM_ONE_PATH, TIMING_HEADER, JSON_TYPE = "/v1/systemone", "Server-Timing", "application/json"
 #: The largest body, compressed and decompressed (TypeSafe's limit).
 MAX_BODY_BYTES = 32 * 1024 * 1024
 #: The most tokens a request may run, over all its sequences: each repeats the state and images, so a request split
@@ -429,10 +431,10 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, body: dict[str, Any], timing: str | None = None) -> None:
         data = json.dumps(body, allow_nan=False).encode()
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header(wire.CONTENT_TYPE, JSON_TYPE)
         self.send_header("Content-Length", str(len(data)))
         if timing:
-            self.send_header("Server-Timing", timing)
+            self.send_header(TIMING_HEADER, timing)
         self.end_headers()
         self.wfile.write(data)
 
@@ -451,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         start = time.perf_counter()
-        if urlsplit(self.path).path != "/v1/systemone":
+        if urlsplit(self.path).path != SYSTEM_ONE_PATH:
             return self._error(404, "not found", close=True)
         length = self.headers.get("Content-Length", "")
         if not length.isdigit():
@@ -595,7 +597,7 @@ def main() -> None:
     ranks.ready()
     captured = isinstance(decider.model, (gemma_graphs.Graphs, qwen_graphs.CudaGraphs))
     info = {"ranks": world, "gpu": torch.cuda.get_device_name(device), "attention": decider.config.attention,
-            "path": path_name(args.fp8, captured, decider.quantization), "weights": decider.quantization or "bf16",
+            "path": path_name(args.fp8, captured, decider.quantization), "weights": decider.quantization or BF16,
             "kernels": (["triton-attention"] if args.triton_attention else []) + kernels(decider.ckpt.backbone),
             "max_length": decider.max_length, "max_request_tokens": max_request_tokens,
             "max_request_images": max_request_images}

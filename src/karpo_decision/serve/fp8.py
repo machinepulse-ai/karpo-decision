@@ -14,6 +14,8 @@ from ..families.gemma import fused
 
 E4M3 = torch.float8_e4m3fn
 E4M3_MAX = torch.finfo(E4M3).max
+#: The first compute capability with FP8 tensor cores (Ada); ``torch._scaled_mm`` needs it.
+FP8_MIN_CAPABILITY = (8, 9)
 #: A decoder layer's projections (a global layer has no ``v_proj``: keys and values share one).
 PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 

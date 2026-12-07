@@ -33,6 +33,16 @@ from .families import gemma
 QUANT_METHOD = "compressed-tensors"
 FP8, NVFP4 = "fp8", "nvfp4"
 SCHEMES = (FP8, NVFP4)
+#: What a checkpoint without a scheme stores (``weights`` in a server's health and an engine's provenance).
+BF16 = "bf16"
+#: compressed-tensors' state of a checkpoint whose tensors are stored quantized, and the observer of its scales.
+STATUS, OBSERVER = "compressed", "minmax"
+HF_CONFIG_FILE = "config.json"
+#: safetensors' framework name for torch tensors.
+FRAMEWORK = "pt"
+CUDA, META = "cuda", "meta"
+#: The attention the backbone is built with, as ``families.gemma.load_backbone`` builds it.
+ATTENTION = "sdpa"
 #: The compressed-tensors format of each scheme.
 FORMATS = {FP8: "float-quantized", NVFP4: "nvfp4-pack-quantized"}
 #: The quantization arguments of each scheme (weights, input activations) that loading relies on.
@@ -61,16 +71,16 @@ SINGLE_FILE = "model.safetensors"
 def config_of(scheme: str) -> dict[str, Any]:
     """The ``quantization_config`` of a checkpoint quantized with ``scheme``."""
     weights, inputs = ARGUMENTS[scheme]
-    args = {"actorder": None, "block_structure": None, "group_size": None, "observer": "minmax",
+    args = {"actorder": None, "block_structure": None, "group_size": None, "observer": OBSERVER,
             "observer_kwargs": {}}
     return {
         "quant_method": QUANT_METHOD,
         "format": FORMATS[scheme],
-        "quantization_status": "compressed",
+        "quantization_status": STATUS,
         "config_groups": {"group_0": {"targets": TARGETS, "format": FORMATS[scheme],
                                       "weights": {**args, **weights},
                                       "input_activations": {**args, **inputs, "observer": None
-                                                            if inputs["dynamic"] is True else "minmax"},
+                                                            if inputs["dynamic"] is True else OBSERVER},
                                       "output_activations": None}},
         "ignore": [],
         "kv_cache_scheme": None,
@@ -83,7 +93,7 @@ def config_of(scheme: str) -> dict[str, Any]:
 def scheme(weights: str | Path) -> str | None:
     """The scheme of the checkpoint whose ``config.json`` is in ``weights``: None when it has no
     ``quantization_config``; ValueError for one this package does not run."""
-    config = json.loads((Path(weights) / "config.json").read_text())
+    config = json.loads((Path(weights) / HF_CONFIG_FILE).read_text())
     quantization = config.get("quantization_config")
     if quantization is None:
         return None
@@ -126,7 +136,7 @@ def _parameters_on_meta() -> Iterator[None]:
         register(module, name, param)
         if param is not None:
             kept = module._parameters[name]
-            module._parameters[name] = type(kept)(kept.to("meta"), requires_grad=kept.requires_grad)
+            module._parameters[name] = type(kept)(kept.to(META), requires_grad=kept.requires_grad)
 
     torch.nn.Module.register_parameter = on_meta
     try:
@@ -137,7 +147,7 @@ def _parameters_on_meta() -> Iterator[None]:
 
 def _tensors(files: list[Path], device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
     for path in files:
-        with safe_open(str(path), "pt", device=str(device)) as shard:
+        with safe_open(str(path), FRAMEWORK, device=str(device)) as shard:
             for name in shard.keys():  # noqa: SIM118 - safe_open has no iterator
                 yield name, shard.get_tensor(name)
 
@@ -159,8 +169,12 @@ def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, dev
     family = families.of(weights)
     if family is not gemma:
         raise ValueError(f"pre-quantized checkpoints are Gemma 4 checkpoints, not {families.model_type(weights)}")
-    if scheme_name == FP8 and (device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9)):
-        raise ValueError("an FP8 checkpoint needs a CUDA GPU with FP8 tensor cores (compute capability 8.9 or later)")
+    if scheme_name == FP8:
+        from .serve.fp8 import FP8_MIN_CAPABILITY
+
+        if device.type != CUDA or torch.cuda.get_device_capability(device) < FP8_MIN_CAPABILITY:
+            raise ValueError("an FP8 checkpoint needs a CUDA GPU with FP8 tensor cores (compute capability "
+                             f"{'.'.join(map(str, FP8_MIN_CAPABILITY))} or later)")
     fp4_gemm = False
     if scheme_name == NVFP4:
         from .serve.nvfp4 import native
@@ -171,7 +185,8 @@ def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, dev
     config = AutoConfig.from_pretrained(str(weights))
     config.quantization_config = None  # read here; Transformers' own quantizer stays out of it
     with _parameters_on_meta():
-        backbone = family.BACKBONES[config.model_type]._from_config(config, dtype=dtype, attn_implementation="sdpa")
+        backbone = family.BACKBONES[config.model_type]._from_config(config, dtype=dtype,
+                                                                     attn_implementation=ATTENTION)
     projections = {name for name, module in backbone.named_modules() if PROJECTION.match(name)}
     if not projections or any(not isinstance(backbone.get_submodule(name), torch.nn.Linear) for name in projections):
         raise ValueError("the backbone's decoder projections are not linear layers")

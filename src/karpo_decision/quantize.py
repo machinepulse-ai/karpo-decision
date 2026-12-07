@@ -43,7 +43,13 @@ from .families import gemma
 from .serve import fp8, nvfp4
 
 PARTIAL_SUFFIX = ".partial"
-HF_CONFIG_FILE = "config.json"
+HF_CONFIG_FILE = prequantized.HF_CONFIG_FILE
+#: A calibration line's request body, when the line holds more than the body.
+REQUEST_KEY = "request"
+#: What Transformers writes in a safetensors header.
+SAFETENSORS_METADATA = {"format": prequantized.FRAMEWORK}
+CPU = "cpu"
+ENCODING = "utf-8"
 #: Copied as they are when the source has them.
 COPIED = (READOUT_FILE, "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json",
           "tokenizer.model", "added_tokens.json", "processor_config.json", "LICENSE")
@@ -110,14 +116,14 @@ def calibrate(source: Path, requests: Path, device: torch.device, limit: int | N
             pending.clear()
 
     try:
-        with requests.open(encoding="utf-8") as lines:
+        with requests.open(encoding=ENCODING) as lines:
             for line in lines:
                 if not line.strip():
                     continue
                 if limit is not None and counts["requests"] >= limit:
                     break
                 item = json.loads(line)
-                body = item["request"] if isinstance(item, dict) and "request" in item else item
+                body = item[REQUEST_KEY] if isinstance(item, dict) and REQUEST_KEY in item else item
                 try:
                     request = read_body(body, {})
                     check_images(request)
@@ -145,7 +151,7 @@ def _weight_scales(files: list[Path], device: torch.device) -> dict[str, torch.T
     scale, from the largest maximum)."""
     peaks: dict[str, torch.Tensor] = {}
     for path in files:
-        with safe_open(str(path), "pt", device=str(device)) as shard:
+        with safe_open(str(path), prequantized.FRAMEWORK, device=str(device)) as shard:
             for name in shard.keys():  # noqa: SIM118 - safe_open has no iterator
                 module = projection(name)
                 if module is not None:
@@ -179,7 +185,8 @@ def _quantized(module: str, weight: torch.Tensor, scheme: str, weight_scales: di
 
 
 def quantize(source: str | Path, target: str | Path, scheme: str, calibration: str | Path | None = None,
-             limit: int | None = None, device: str = "cuda", batch: int = DEFAULT_BATCH) -> dict[str, Any]:
+             limit: int | None = None, device: str = prequantized.CUDA,
+             batch: int = DEFAULT_BATCH) -> dict[str, Any]:
     """A ``scheme`` copy of the decision checkpoint in ``source`` written to ``target``; returns a summary."""
     source, target, device_ = Path(source), Path(target), torch.device(device)
     partial = target.with_name(target.name + PARTIAL_SUFFIX)
@@ -215,7 +222,7 @@ def quantize(source: str | Path, target: str | Path, scheme: str, calibration: s
     projections = 0
     for path in files:
         out: dict[str, torch.Tensor] = {}
-        with safe_open(str(path), "pt", device="cpu") as shard:
+        with safe_open(str(path), prequantized.FRAMEWORK, device=CPU) as shard:
             for name in shard.keys():  # noqa: SIM118 - safe_open has no iterator
                 tensor = shard.get_tensor(name)
                 module = projection(name)
@@ -224,7 +231,7 @@ def quantize(source: str | Path, target: str | Path, scheme: str, calibration: s
                     continue
                 out.update(_quantized(module, tensor.to(device_), scheme, weight_scales, input_scales))
                 projections += 1
-        save_file(out, str(partial / path.name), metadata={"format": "pt"})
+        save_file(out, str(partial / path.name), metadata=SAFETENSORS_METADATA)
         weight_map.update(dict.fromkeys(out, path.name))
         total += sum(t.numel() * t.element_size() for t in out.values())
         del out
@@ -244,9 +251,9 @@ def quantize(source: str | Path, target: str | Path, scheme: str, calibration: s
     if (source / LICENSES_DIR).is_dir():
         shutil.copytree(source / LICENSES_DIR, partial / LICENSES_DIR)
     if (source / NOTICE_FILE).is_file():
-        notice = (source / NOTICE_FILE).read_text(encoding="utf-8").rstrip("\n") + "\n"
+        notice = (source / NOTICE_FILE).read_text(encoding=ENCODING).rstrip("\n") + "\n"
         (partial / NOTICE_FILE).write_text(notice + MODIFICATION_NOTICE.format(
-            name=target.name, source=source.name, scheme=scheme.upper()), encoding="utf-8")
+            name=target.name, source=source.name, scheme=scheme.upper()), encoding=ENCODING)
     if prequantized.scheme(partial) != scheme:
         raise ValueError(f"{partial} does not read back as {scheme}")
     partial.rename(target)
@@ -264,7 +271,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--calibration", type=Path, help="nvfp4: JSONL of calibration requests")
     parser.add_argument("--limit", type=int, help="nvfp4: read at most this many calibration requests")
     parser.add_argument("--batch", type=int, default=DEFAULT_BATCH, help="calibration requests per forward pass")
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--device", default=prequantized.CUDA)
     args = parser.parse_args(argv)
     try:
         summary = quantize(args.source, args.target, args.scheme, args.calibration, args.limit, args.device,

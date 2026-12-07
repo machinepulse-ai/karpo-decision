@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from ..families.gemma import fused
+from ..prequantized import CUDA
 
 try:  # Triton comes with PyTorch's CUDA builds; without it the compiled torch ops quantize
     import triton
@@ -289,7 +290,7 @@ class Quantized:
 
 def native(device: torch.device) -> bool:
     """Whether ``device`` runs the FP4 GEMM: a Blackwell GPU and a PyTorch with two-level-scaled NVFP4 ``scaled_mm``."""
-    if device.type != "cuda" or not RECIPE or not hasattr(torch, "_scaled_mm_v2"):
+    if device.type != CUDA or not RECIPE or not hasattr(torch, "_scaled_mm_v2"):
         return False
     return torch.cuda.get_device_capability(device)[0] in FP4_MAJORS
 

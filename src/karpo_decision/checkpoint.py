@@ -1,7 +1,8 @@
 """Checkpoints: a directory with ``decision_config.json``, ``readout.safetensors`` (``{"weight": [codes, hidden]}``),
 the processor files, and the backbone's weights (or, for an untrained initialization, the config's ``backbone``
 path to them). The backbone's ``config.json`` picks its model family (``families``), which loads the processor and
-the backbone and gives the packed forward pass.
+the backbone and gives the packed forward pass; a ``quantization_config`` in it marks a pre-quantized Gemma 4
+checkpoint, whose backbone loads through ``prequantized`` with its decoder projections in FP8 or NVFP4.
 
 ``initialize`` starts a model from a base checkpoint of any family: its answer codes from the tokenizer, its readout
 rows from the base language-model head's rows of those code tokens (the input embeddings when they are tied), causal
@@ -20,7 +21,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from . import families
+from . import families, prequantized
 from .codes import answer_codes
 from .config import DEFAULT_MAX_PIXELS, Attention, DecisionConfig
 from .model.readout import Readout
@@ -46,6 +47,8 @@ class Checkpoint:
     readout: Readout
     directory: Path
     family: ModuleType
+    #: ``prequantized.FP8`` or ``prequantized.NVFP4`` when the checkpoint stores its decoder projections quantized.
+    quantization: str | None = None
 
 
 def _dtype(name: str) -> torch.dtype:
@@ -62,17 +65,19 @@ def load(directory: str | Path, device: str | torch.device = "cuda", dtype: torc
     config = DecisionConfig.load(directory)
     weights = Path(config.backbone) if config.backbone else directory
     family = families.of(weights)
+    quantization = prequantized.scheme(weights)
     processor = family.load_processor(directory if (directory / "tokenizer.json").exists() else weights,
                                       config.max_pixels)
     tokenizer = processor.tokenizer
     for code, token_id in zip(config.codes, config.token_ids, strict=True):
         if tokenizer.encode(code, add_special_tokens=False) != [token_id]:
             raise ValueError(f"code {code!r} is not token {token_id} of this tokenizer")
-    backbone = family.load_backbone(weights, dtype)
+    device = torch.device(device)
+    backbone = (prequantized.load_backbone(weights, quantization, dtype, device) if quantization
+                else family.load_backbone(weights, dtype))
     readout = Readout.from_rows(load_file(str(directory / READOUT_FILE))[READOUT_KEY], _dtype(config.readout_dtype),
                                 family.logit_cap(backbone))
-    device = torch.device(device)
-    return Checkpoint(config, processor, backbone.to(device), readout.to(device), directory, family)
+    return Checkpoint(config, processor, backbone.to(device), readout.to(device), directory, family, quantization)
 
 
 def lm_head_rows(base: str | Path, token_ids: list[int]) -> torch.Tensor:

@@ -84,16 +84,31 @@ def mlp(module: Any, x: Quantized) -> torch.Tensor:
 
 
 class Fp8Linear(torch.nn.Module):
-    """A bias-free ``nn.Linear`` with an e4m3 weight and one scale per output feature."""
+    """A bias-free ``nn.Linear`` with an e4m3 weight and one scale per output feature: quantized from a bf16 linear
+    at load (``Fp8Linear(linear)``) or read from a pre-quantized checkpoint (``Fp8Linear.stored``)."""
 
     def __init__(self, linear: torch.nn.Linear) -> None:
         super().__init__()
         if linear.bias is not None:
             raise ValueError("FP8 projections have no bias")
-        weight, scale = _to_e4m3(linear.weight.detach())
+        self._hold(*_to_e4m3(linear.weight.detach()))
+
+    @classmethod
+    def stored(cls, weight: torch.Tensor, scale: torch.Tensor) -> Fp8Linear:
+        """The projection a checkpoint holds: ``weight`` (out, in) e4m3 and ``scale`` (out, 1) float32, as
+        ``_to_e4m3`` makes them."""
+        module = cls.__new__(cls)
+        torch.nn.Module.__init__(module)
+        module._hold(weight, scale.float())
+        return module
+
+    def _hold(self, weight: torch.Tensor, scale: torch.Tensor) -> None:
+        if weight.dtype != E4M3 or scale.shape != (weight.shape[0], 1):
+            raise ValueError(f"an FP8 projection is an e4m3 (out, in) weight and (out, 1) scales, not {weight.dtype} "
+                             f"{tuple(weight.shape)} and {tuple(scale.shape)}")
         self.register_buffer("weight", weight)
         self.register_buffer("scale", scale.t().contiguous())  # (1, out)
-        self.in_features, self.out_features = linear.in_features, linear.out_features
+        self.out_features, self.in_features = weight.shape
 
     def forward(self, x: torch.Tensor | Quantized) -> torch.Tensor:
         q = x if isinstance(x, Quantized) else Quantized.of(x)
@@ -113,5 +128,11 @@ def quantize(model: torch.nn.Module) -> int:
                     setattr(parent, name, Fp8Linear(child))
                     replaced += 1
         torch.cuda.empty_cache()
-    model.norm_input, model.mlp = norm, mlp  # each activation quantized once, inside the fused op that makes it
+    attach(model)
     return replaced
+
+
+def attach(model: torch.nn.Module) -> None:
+    """``norm`` and ``mlp`` as the ``norm_input`` and ``mlp`` hooks of ``model`` (a ``Packed`` whose decoder projections
+    are ``Fp8Linear``): each activation quantized once, inside the fused op that makes it."""
+    model.norm_input, model.mlp = norm, mlp

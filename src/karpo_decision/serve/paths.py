@@ -1,6 +1,8 @@
 """The opt-in serving paths each backbone ``model_type`` runs: ``fp8`` (``serve.fp8``, ``serve.qwen_fp8``), ``graphs``
 (CUDA graphs, with or without ``fp8``: ``serve.graphs``, ``serve.qwen_graphs``) and ``triton_attention``
-(``families.gemma.triton_attention``). Read from the checkpoint's files, before any weights load."""
+(``families.gemma.triton_attention``). Read from the checkpoint's files, before any weights load. A pre-quantized
+checkpoint (``prequantized``) runs its own FP8 or NVFP4 projections: ``fp8`` is refused for it, and so is the MLX
+backend."""
 
 from __future__ import annotations
 
@@ -8,11 +10,13 @@ from pathlib import Path
 
 from ..config import DecisionConfig
 from ..families import model_type
+from ..prequantized import NVFP4, checkpoint_scheme
 
 #: The names of the opt-in paths, also the engine's options.
 FP8, GRAPHS, TRITON_ATTENTION = "fp8", "graphs", "triton_attention"
 #: The names of the paths a server runs, by FP8 and graphs.
 PLAIN_PATH, GRAPHS_PATH, FP8_PATH, FP8_GRAPHS_PATH = "plain", "graphs", "fp8", "fp8-graphs"
+NVFP4_PATH, NVFP4_GRAPHS_PATH = "nvfp4", "nvfp4-graphs"
 #: Supported inference backends.
 BACKEND_TORCH = "torch"
 BACKEND_MLX = "mlx"
@@ -41,6 +45,12 @@ def require(checkpoint: str | Path, fp8: bool = False, triton_attention: bool = 
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     name = backbone_type(checkpoint)
+    quantized = checkpoint_scheme(checkpoint)
+    if quantized and fp8:
+        raise ValueError(f"the checkpoint's projections are already {quantized}: fp8 quantizes a bf16 checkpoint at "
+                         "load")
+    if quantized and backend == BACKEND_MLX:
+        raise ValueError(f"backend={BACKEND_MLX!r} reads bf16 checkpoints, not {quantized} ones")
     if backend == BACKEND_MLX:
         for path, asked in ((FP8, fp8), (TRITON_ATTENTION, triton_attention), (GRAPHS, graphs)):
             if asked:
@@ -55,8 +65,11 @@ def require(checkpoint: str | Path, fp8: bool = False, triton_attention: bool = 
     return supported
 
 
-def path_name(fp8: bool, captured: bool) -> str:
-    """The name of the path a server runs: ``fp8`` for FP8 projections, ``captured`` for CUDA graphs."""
-    if fp8:
+def path_name(fp8: bool, captured: bool, quantization: str | None = None) -> str:
+    """The name of the path a server runs: ``fp8`` for FP8 projections (made at load, or a pre-quantized FP8
+    checkpoint's), ``quantization`` for a pre-quantized checkpoint's scheme, ``captured`` for CUDA graphs."""
+    if quantization == NVFP4:
+        return NVFP4_GRAPHS_PATH if captured else NVFP4_PATH
+    if fp8 or quantization:
         return FP8_GRAPHS_PATH if captured else FP8_PATH
     return GRAPHS_PATH if captured else PLAIN_PATH

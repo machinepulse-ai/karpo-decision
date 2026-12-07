@@ -78,6 +78,7 @@ from ..decider import (
 from ..encoding import Encoded, ImageError, LengthError
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
+from ..prequantized import kernels
 from ..protocol import ASSETS, IMAGE_DATA_URL, IMAGE_URL, VIEWPORT_SCREENSHOT, Request, RequestError, images_of
 from ..templates import BLOCKS, template
 from . import graphs, qwen_fp8, qwen_graphs, wire
@@ -221,6 +222,21 @@ def scrub(node: Any) -> Any:
     if isinstance(node, list):
         return [scrub(item) for item in node]
     return node
+
+
+def read_body(body: Any, parts: Mapping[str, bytes]) -> Request:
+    """The request a decoded JSON body asks (its multipart ``parts`` claimed by their assets): lone surrogates
+    replaced (``scrub``), the state, questions, legacy images and assets taken."""
+    body = scrub(body)
+    if not isinstance(body, dict):
+        raise RequestError("the body must be a JSON object")
+    body = wire.claim(body, parts)
+    request: Request = {"state": body.get("state", ""), "questions": body.get("questions")}
+    if body.get("images"):
+        request["images"] = body["images"]
+    if body.get(ASSETS) is not None:
+        request[ASSETS] = body[ASSETS]
+    return request
 
 
 def check_images(request: Request) -> None:
@@ -449,15 +465,7 @@ class Handler(BaseHTTPRequestHandler):
             parts: dict[str, bytes] = {}
             if content_type.split(";")[0].strip().lower() == wire.MULTIPART:
                 raw, parts = wire.parse_multipart(raw, content_type)
-            body = scrub(json.loads(raw))
-            if not isinstance(body, dict):
-                raise RequestError("the body must be a JSON object")
-            body = wire.claim(body, parts)
-            request: Request = {"state": body.get("state", ""), "questions": body.get("questions")}
-            if body.get("images"):
-                request["images"] = body["images"]
-            if body.get(ASSETS) is not None:
-                request[ASSETS] = body[ASSETS]
+            request = read_body(json.loads(raw), parts)
             encoding = time.perf_counter()
             check_images(request)
             plan = decider.plan(request)
@@ -585,10 +593,12 @@ def main() -> None:
         os._exit(0)
     ranks = Ranks(runner, [Channel(group, other) for other, group in enumerate(groups, start=1)])
     ranks.ready()
+    captured = isinstance(decider.model, (gemma_graphs.Graphs, qwen_graphs.CudaGraphs))
     info = {"ranks": world, "gpu": torch.cuda.get_device_name(device), "attention": decider.config.attention,
-            "path": path_name(args.fp8, isinstance(decider.model, (gemma_graphs.Graphs, qwen_graphs.CudaGraphs))),
-            "kernels": ["triton-attention"] if args.triton_attention else [], "max_length": decider.max_length,
-            "max_request_tokens": max_request_tokens, "max_request_images": max_request_images}
+            "path": path_name(args.fp8, captured, decider.quantization), "weights": decider.quantization or "bf16",
+            "kernels": (["triton-attention"] if args.triton_attention else []) + kernels(decider.ckpt.backbone),
+            "max_length": decider.max_length, "max_request_tokens": max_request_tokens,
+            "max_request_images": max_request_images}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
     server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
                     max_request_images=max_request_images)

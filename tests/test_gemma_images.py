@@ -5,21 +5,20 @@ before an image longer than the window, two sequences with images and a text-onl
 of a sequence that follows another. Every picture is its own seeded noise, so a feature written at the wrong row or in
 another sequence shows."""
 
-import contextlib
 import random
 
 import pytest
 import torch
 
-pytest.importorskip("transformers.models.gemma4")
 pytest.importorskip("PIL")
+pytest.importorskip("transformers.models.gemma4")
 from PIL import Image  # noqa: E402
-from test_gemma_blocks import rule_a, varlen_reference  # noqa: E402
+from test_gemma_blocks import rule_a, varlen_reference  # noqa: E402, F401  (varlen_reference: tests/gpu)
 from test_gemma_vision import SMALL, TOKENS, tiny_backbone  # noqa: E402
 
 from karpo_decision.encoding import Encoded  # noqa: E402
 from karpo_decision.families.gemma import packed as gp  # noqa: E402
-from karpo_decision.families.gemma import sliding_attention, vision  # noqa: E402
+from karpo_decision.families.gemma import vision  # noqa: E402
 from karpo_decision.model.packed import pack  # noqa: E402
 
 WINDOW = 96  # longer than any image at 70 soft tokens
@@ -30,12 +29,6 @@ CPU = torch.device("cpu")
 def backbone():
     return tiny_backbone(WINDOW, types=("sliding_attention", "sliding_attention", "full_attention",
                                         "sliding_attention", "full_attention"))
-
-
-@pytest.fixture
-def cpu_kernels(monkeypatch):
-    monkeypatch.setattr(sliding_attention, "varlen_attn", varlen_reference)
-    monkeypatch.setattr(gp, "sdpa_kernel", lambda *_: contextlib.nullcontext())
 
 
 def picture(seed: int, size=(640, 480)):
@@ -156,7 +149,7 @@ LAYOUTS = {
 
 
 @pytest.mark.parametrize("name", list(LAYOUTS))
-def test_packed_images_match_transformers(backbone, cpu_kernels, name):
+def test_packed_images_match_transformers(backbone, name):
     seqs = LAYOUTS[name]()
     packed = gp.Packed(backbone, "bidirectional")
     with torch.inference_mode():
@@ -165,7 +158,7 @@ def test_packed_images_match_transformers(backbone, cpu_kernels, name):
     torch.testing.assert_close(ours, theirs, atol=1e-10, rtol=1e-9)
 
 
-def test_the_images_change_the_answer(backbone, cpu_kernels):
+def test_the_images_change_the_answer(backbone):
     """The soft tokens' rows carry the images: another picture of the same size gives another readout."""
     a = sequence(6, images(picture(10)), 4)
     other = images(picture(11))
@@ -175,19 +168,19 @@ def test_the_images_change_the_answer(backbone, cpu_kernels):
         assert not torch.allclose(packed(pack([a], None, CPU)), packed(pack([b], None, CPU)))
 
 
-def test_images_need_a_bidirectional_checkpoint(backbone, cpu_kernels):
+def test_images_need_a_bidirectional_checkpoint(backbone):
     """Images are supported on bidirectional checkpoints only, the ones the image path was validated on."""
     with pytest.raises(ValueError, match="bidirectional"):
         gp.Packed(backbone, "causal")(pack([sequence(6, images(picture(12)), 4)], None, CPU))
 
 
-def test_an_image_longer_than_the_window_is_refused(cpu_kernels):
+def test_an_image_longer_than_the_window_is_refused():
     small = tiny_backbone(16)
     with pytest.raises(ValueError, match="sliding window"):
         gp.Packed(small, "bidirectional")(pack([sequence(3, images(picture(13)), 3)], None, CPU))
 
 
-def test_soft_tokens_and_features_must_agree(backbone, cpu_kernels):
+def test_soft_tokens_and_features_must_agree(backbone):
     s = sequence(6, images(picture(14)), 4)
     short = Encoded(**{**s.__dict__, "input_ids": torch.where(s.input_ids == TOKENS.soft, 5, s.input_ids)})
     short.input_ids[7] = TOKENS.soft
@@ -195,7 +188,7 @@ def test_soft_tokens_and_features_must_agree(backbone, cpu_kernels):
         gp.Packed(backbone, "bidirectional")(pack([short], None, CPU))
 
 
-def test_images_without_soft_tokens_are_refused(backbone, cpu_kernels):
+def test_images_without_soft_tokens_are_refused(backbone):
     s = sequence(6, images(picture(15)), 4)
     text = Encoded(**{**s.__dict__, "input_ids": torch.where(s.input_ids == TOKENS.soft, 5, s.input_ids)})
     with pytest.raises(ValueError, match="no image soft tokens"):

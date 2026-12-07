@@ -15,9 +15,10 @@ Attention follows Sieve-31B-v3's rule A, by segments (``Pack.segment_ids``) and 
 query of exactly one virtual sequence, in pack order, and each virtual sequence gathers its keys (the shared block's
 rows, then its own) with ``index_select``, whose backward sums each branch's gradient into the shared rows. Sliding
 layers run one varlen flash-attention call with separate query and key boundaries and the window (1023, 0)
-(``sliding_attention``: flash-attention 4 on Blackwell, FlashAttention-2 elsewhere); global
-layers (head size beyond flash attention's 256) run cuDNN's FROST kernels per virtual sequence on Blackwell
-(``global_attention``), PyTorch's memory-efficient attention elsewhere. A bidirectional model computes its last layer
+(``sliding_attention``: flash-attention 4 on Blackwell, FlashAttention-2 on other CUDA devices, chunked windowed SDPA
+off CUDA); global layers (head size beyond flash attention's 256) run cuDNN's FROST kernels per virtual sequence on
+Blackwell (``global_attention``), PyTorch's memory-efficient attention on other CUDA devices, and chunked SDPA off
+CUDA. A bidirectional model computes its last layer
 (a global layer) only at the markers, each over its own virtual sequence.
 A pack padded for a CUDA graph (``PaddedPlan``: one single-block sequence and its padding) runs its global layers as one
 varlen memory-efficient call (``global_attention.padded``). With ``global_attend`` set (``triton_attention.enable``,
@@ -35,6 +36,7 @@ branch sees.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -49,6 +51,8 @@ from ...model.packed import Pack, PackedLayers
 from . import fused, global_attention, sliding_attention, vision
 
 SLIDING, GLOBAL = "sliding_attention", "full_attention"
+#: Query rows answered per SDPA call in ``Packed._global`` off CUDA (keeps attention score memory linear in length).
+GLOBAL_CHUNK = 256
 
 
 @dataclass
@@ -207,15 +211,39 @@ class Packed(PackedLayers):
                                                         lens[i, 1, :1], causal, scale))
             out = torch.cat(outs)
             return out.reshape(out.shape[0], -1)
-        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+        cuda = query.is_cuda
+        mps = query.device.type == "mps"
+        backend = sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION) if cuda else contextlib.nullcontext()
+        with backend:
             for qa, qb, ka, kb in zip(q_bounds[:-1], q_bounds[1:], k_bounds[:-1], k_bounds[1:], strict=True):
-                if qb == qa:
+                lq, lk = qb - qa, kb - ka
+                if lq == 0:
                     continue
+                if causal and lk < lq:
+                    raise ValueError(f"global attention: {lq} causal queries over {lk} keys leaves queries without a "
+                                     "key")
                 q, k, v = (t[:, a:b].transpose(1, 2) for t, a, b in ((query, qa, qb), (key, ka, kb), (value, ka, kb)))
-                mask = causal_lower_right(qb - qa, kb - ka) if causal and qb - qa != kb - ka else None
-                outs.append(F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale,
-                                                           is_causal=causal and mask is None,
-                                                           enable_gqa=k.shape[1] != q.shape[1]).transpose(1, 2))
+                step = lq if cuda else GLOBAL_CHUNK
+                for start in range(0, lq, step):
+                    end = min(start + step, lq)
+                    cq = end - start
+                    if causal and mps:
+                        # On MPS (PyTorch 2.15), is_causal=True corrupts half/bf16 head_dim=512 outputs for lengths
+                        # >= 17, and varying key lengths per chunk bloat MPSGraph's cache; an explicit bool mask over
+                        # all lk keys keeps one constant key shape per sequence and avoids both.
+                        ck = lk
+                        i = torch.arange(start, end, device=query.device)[:, None] + (lk - lq)
+                        j = torch.arange(lk, device=query.device)[None, :]
+                        mask: Any = j <= i
+                    else:
+                        ck = end + lk - lq if causal else lk
+                        mask = causal_lower_right(cq, ck) if causal and cq != ck else None
+                    outs.append(F.scaled_dot_product_attention(q[:, :, start:end], k[:, :, :ck], v[:, :, :ck],
+                                                               attn_mask=mask, scale=scale,
+                                                               is_causal=causal and mask is None,
+                                                               enable_gqa=k.shape[1] != q.shape[1]).transpose(1, 2))
+        if not outs:
+            return query.new_empty(0, query.shape[2] * query.shape[3])
         out = torch.cat(outs, dim=1)
         return out.reshape(out.shape[1], -1)
 

@@ -15,7 +15,7 @@ Chunked evaluation threshold and marker-only last-layer design draw on ``fluxcod
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import mlx.core as mx
@@ -24,10 +24,10 @@ import numpy as np
 from ...families.gemma.packed import block_plan as gemma_block_plan
 from .vision import ImageSpanPlan, see_whole
 
-#: Query rows per sliding-window SDPA call; each chunk reads at most ``SLIDING_CHUNK + window - 1`` keys.
-SLIDING_CHUNK = 256
+#: Query rows per sliding-window SDPA call when an explicit window mask is needed.
+SLIDING_CHUNK = 512
 #: Query rows per global SDPA call.
-GLOBAL_CHUNK = 256
+GLOBAL_CHUNK = 1024
 #: Score-matrix byte threshold above which a chunk is evaluated immediately to bound peak memory.
 SCORES_AT_ONCE = 64 * 1024 * 1024
 
@@ -46,12 +46,15 @@ class SequencePlan:
 
 @dataclass
 class MLXBlockPlan:
-    """Attention plan built once per pack from ``Pack`` on CPU."""
+    """Attention plan built once per pack from ``Pack`` on CPU, with per-pack mask caches shared across layers."""
 
     sequences: tuple[SequencePlan, ...]
     segments: np.ndarray  # (T,) int32 segment id per pack token
     markers: mx.array  # (M,) int32 marker rows in pack order
     images: ImageSpanPlan | None = None
+    window_masks: dict[tuple[int, int, int, int], mx.array] = field(default_factory=dict)
+    global_masks: dict[tuple[int, int, int, bool], mx.array] = field(default_factory=dict)
+    marker_masks: dict[tuple[int, int, int], mx.array] = field(default_factory=dict)
 
 
 def build_plan(pack: Any, window: int) -> MLXBlockPlan:
@@ -81,30 +84,54 @@ def _maybe_eval(part: mx.array, n_heads: int, cq: int, ck: int) -> None:
         mx.eval(part)
 
 
-def _window_mask(cq: int, ck: int, shift: int, window: int) -> mx.array | str:
+def _window_mask(cq: int, ck: int, shift: int, window: int,
+                 cache: dict[tuple[int, int, int, int], mx.array]) -> mx.array | str:
     """Chunk-local sliding window mask for ``cq`` queries aligned at the end of ``ck`` keys (``shift = ck - cq``)."""
     # Query r sees key j iff r + shift - (window - 1) <= j <= r + shift.
-    if ck <= window and shift == ck - cq and cq == ck:
+    # When ck <= window and queries are bottom-right aligned, every j >= 0 satisfies j > i - window,
+    # so MLX's fused bottom-right ``"causal"`` SDPA kernel matches identically without allocating a bool mask.
+    if ck <= window and shift == ck - cq:
         return "causal"
+    key = (cq, ck, shift, window)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
     i = mx.arange(cq, dtype=mx.int32)[:, None] + shift
     j = mx.arange(ck, dtype=mx.int32)[None, :]
-    return (j <= i) & (j > i - window)
+    mask = (j <= i) & (j > i - window)
+    mx.eval(mask)
+    cache[key] = mask
+    return mask
 
 
 def _sliding_contiguous(query: mx.array, key: mx.array, value: mx.array, q_start: int, q_end: int,
-                        k_floor: int, window: int) -> list[mx.array]:
+                        k_floor: int, window: int,
+                        cache: dict[tuple[int, int, int, int], mx.array]) -> list[mx.array]:
     """Chunked sliding-window SDPA for queries ``[q_start, q_end)`` whose valid keys start at ``k_floor``."""
     parts: list[mx.array] = []
     n_heads = query.shape[1]
     left = window - 1
-    for start in range(q_start, q_end, SLIDING_CHUNK):
-        end = min(start + SLIDING_CHUNK, q_end)
-        lo = max(k_floor, start - left)
-        hi = end
-        cq, ck = end - start, hi - lo
-        mask = _window_mask(cq, ck, ck - cq, window)
+    start = q_start
+    # Fast path: the first up to min(window, 2 * SLIDING_CHUNK) tokens from k_floor fit inside a single
+    # bottom-right causal SDPA call without constructing an explicit sliding boolean mask.
+    if start == k_floor and start < q_end:
+        prefix_end = min(q_end, k_floor + min(window, 2 * SLIDING_CHUNK))
+        cq = prefix_end - start
         part = mx.fast.scaled_dot_product_attention(
-            query[:, :, start:end, :], key[:, :, lo:hi, :], value[:, :, lo:hi, :], scale=1.0, mask=mask
+            query[:, :, start:prefix_end, :], key[:, :, k_floor:prefix_end, :], value[:, :, k_floor:prefix_end, :],
+            scale=1.0, mask="causal",
+        )
+        _maybe_eval(part, n_heads, cq, cq)
+        parts.append(part)
+        start = prefix_end
+    for pos in range(start, q_end, SLIDING_CHUNK):
+        end = min(pos + SLIDING_CHUNK, q_end)
+        lo = max(k_floor, pos - left)
+        hi = end
+        cq, ck = end - pos, hi - lo
+        mask = _window_mask(cq, ck, ck - cq, window, cache)
+        part = mx.fast.scaled_dot_product_attention(
+            query[:, :, pos:end, :], key[:, :, lo:hi, :], value[:, :, lo:hi, :], scale=1.0, mask=mask
         )
         _maybe_eval(part, n_heads, cq, ck)
         parts.append(part)
@@ -122,7 +149,7 @@ def sliding_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBlo
     for seq in plan.sequences:
         # Shared block [start, shared_end) + branch 1 [shared_end, b1_end) form one contiguous causal run.
         first_end = seq.branches[0][1] if seq.branches else seq.end
-        parts.extend(_sliding_contiguous(query, key, value, seq.start, first_end, seq.start, window))
+        parts.extend(_sliding_contiguous(query, key, value, seq.start, first_end, seq.start, window, plan.window_masks))
 
         # Branches 2..K: only chunks within window-1 of branch start need the shared tail; later chunks are zero-copy.
         for b_start, b_end in seq.branches[1:]:
@@ -145,7 +172,7 @@ def sliding_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBlo
                         kk = key[:, :, b_start:b_start + stop, :]
                         vv = value[:, :, b_start:b_start + stop, :]
                 ck = kk.shape[2]
-                mask = _window_mask(cq, ck, ck - cq, window)
+                mask = _window_mask(cq, ck, ck - cq, window, plan.window_masks)
                 part = mx.fast.scaled_dot_product_attention(
                     query[:, :, b_start + offset:b_start + stop, :], kk, vv, scale=1.0, mask=mask
                 )
@@ -191,7 +218,7 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
     n_heads = query.shape[1]
     parts: list[mx.array] = []
 
-    for seq in plan.sequences:
+    for seq_idx, seq in enumerate(plan.sequences):
         # 1. Shared block [start, shared_end): zero-copy slice.
         parts.extend(_global_chunked(
             query[:, :, seq.start:seq.shared_end, :],
@@ -214,7 +241,7 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
             continue
 
         # 3. Branches 2..K: when shared dominates, chunk over zero-copy [start, end) with a chunk-local bool mask
-        # (zero K/V copies, batching small branches); otherwise concat [shared, branch_k] one branch at a time.
+        # (cached once per pack across all global layers); otherwise concat [shared, branch_k] one branch at a time.
         shared_len = seq.shared_end - seq.start
         max_branch = max(be - bs for bs, be in seq.branches[1:])
         seq_len = seq.end - seq.start
@@ -226,14 +253,19 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
                 k_hi = q_hi if causal else seq.end
                 ck = k_hi - seq.start
                 cq = q_hi - q_lo
-                qs = plan.segments[q_lo:q_hi][:, None]
-                ks = seq_segs[:ck][None, :]
-                ok = (ks == 0) | (ks == qs)
-                if causal:
-                    q_pos = np.arange(q_lo, q_hi, dtype=np.int32)[:, None]
-                    k_pos = np.arange(seq.start, k_hi, dtype=np.int32)[None, :]
-                    ok &= k_pos <= q_pos
-                mask = mx.array(ok)
+                mkey = (seq_idx, q_lo, q_hi, causal)
+                mask = plan.global_masks.get(mkey)
+                if mask is None:
+                    qs = plan.segments[q_lo:q_hi][:, None]
+                    ks = seq_segs[:ck][None, :]
+                    ok = (ks == 0) | (ks == qs)
+                    if causal:
+                        q_pos = np.arange(q_lo, q_hi, dtype=np.int32)[:, None]
+                        k_pos = np.arange(seq.start, k_hi, dtype=np.int32)[None, :]
+                        ok &= k_pos <= q_pos
+                    mask = mx.array(ok)
+                    mx.eval(mask)
+                    plan.global_masks[mkey] = mask
                 part = mx.fast.scaled_dot_product_attention(
                     query[:, :, q_lo:q_hi, :], key[:, :, seq.start:k_hi, :], value[:, :, seq.start:k_hi, :],
                     scale=1.0, mask=mask
@@ -260,7 +292,7 @@ def global_attend_markers(query_markers: mx.array, key: mx.array, value: mx.arra
     n_heads = query_markers.shape[1]
     parts: list[mx.array] = []
 
-    for seq in plan.sequences:
+    for seq_idx, seq in enumerate(plan.sequences):
         m_lo, m_hi = seq.marker_start, seq.marker_end
         if not seq.branches:
             part = mx.fast.scaled_dot_product_attention(
@@ -282,16 +314,22 @@ def global_attend_markers(query_markers: mx.array, key: mx.array, value: mx.arra
         for offset in range(0, n_markers, GLOBAL_CHUNK):
             stop = min(offset + GLOBAL_CHUNK, n_markers)
             cq = stop - offset
-            ok = np.zeros((cq, seq_len), dtype=bool)
-            ok[:, :shared_len] = True
-            for row, (bs, be) in enumerate(seq.branches[offset:stop]):
-                ok[row, bs - seq.start:be - seq.start] = True
+            mkey = (seq_idx, offset, stop)
+            mask = plan.marker_masks.get(mkey)
+            if mask is None:
+                ok = np.zeros((cq, seq_len), dtype=bool)
+                ok[:, :shared_len] = True
+                for row, (bs, be) in enumerate(seq.branches[offset:stop]):
+                    ok[row, bs - seq.start:be - seq.start] = True
+                mask = mx.array(ok)
+                mx.eval(mask)
+                plan.marker_masks[mkey] = mask
             part = mx.fast.scaled_dot_product_attention(
                 query_markers[:, :, m_lo + offset:m_lo + stop, :],
                 k_seq,
                 v_seq,
                 scale=1.0,
-                mask=mx.array(ok),
+                mask=mask,
             )
             _maybe_eval(part, n_heads, cq, seq_len)
             parts.append(part)

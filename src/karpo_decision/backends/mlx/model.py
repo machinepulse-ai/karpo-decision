@@ -156,7 +156,7 @@ def parse_text_config(config_dict: dict[str, Any], attention: Attention) -> Text
 
 def rms_norm(x: mx.array, weight: mx.array | None, eps: float) -> mx.array:
     """Gemma 4 RMSNorm: normalized and scaled in float32, cast back to ``x.dtype``."""
-    w = None if weight is None else weight.astype(mx.float32)
+    w = None if weight is None else (weight if weight.dtype == mx.float32 else weight.astype(mx.float32))
     return mx.fast.rms_norm(x.astype(mx.float32), w, eps).astype(x.dtype)
 
 
@@ -207,24 +207,34 @@ def rotary_frequencies(head_dim: int, base: float, fraction: float) -> np.ndarra
 
 def rotary_tables(positions: mx.array, head_dim: int, base: float, fraction: float,
                   dtype: mx.Dtype) -> tuple[mx.array, mx.array]:
-    """(T, head_dim) cosines and sines for ``positions`` (1-D), angles computed in float32."""
+    """``(T, head_dim // 2)`` half-head cosines and sines for ``positions`` (1-D), angles computed in float32."""
     freqs = mx.array(rotary_frequencies(head_dim, base, fraction), dtype=mx.float32)
     angles = positions.astype(mx.float32)[:, None] * freqs[None, :]
-    emb = mx.concatenate([angles, angles], axis=-1)
-    return mx.cos(emb).astype(dtype), mx.sin(emb).astype(dtype)
+    return mx.cos(angles).astype(dtype), mx.sin(angles).astype(dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def _rope_half(x1: mx.array, x2: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    return mx.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
 
 
 def apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    """Apply rotary position embeddings to ``x`` of shape ``(..., head_dim)`` with broadcastable ``cos``/``sin``."""
+    """Apply rotary position embeddings to ``(..., head_dim)`` with half- or full-head ``cos``/``sin``."""
     half = x.shape[-1] // 2
-    rotated = mx.concatenate([-x[..., half:], x[..., :half]], axis=-1)
-    return x * cos + rotated * sin
+    cos_h = cos[..., :half] if cos.shape[-1] == x.shape[-1] else cos
+    sin_h = sin[..., :half] if sin.shape[-1] == x.shape[-1] else sin
+    return _rope_half(x[..., :half], x[..., half:], cos_h, sin_h)
 
 
 @partial(mx.compile, shapeless=True)
 def gelu_mul(gate: mx.array, up: mx.array) -> mx.array:
     """``gelu_pytorch_tanh(gate) * up`` with the tanh gate computed in float32 (matching PyTorch in bf16)."""
     return nn.gelu_approx(gate.astype(mx.float32)).astype(gate.dtype) * up
+
+
+@partial(mx.compile, shapeless=True)
+def _add_scale(h: mx.array, x: mx.array, scale: mx.array) -> mx.array:
+    return (h + x) * scale
 
 
 @dataclass
@@ -297,7 +307,8 @@ class DecoderLayer:
         attended = attended[0].transpose(1, 0, 2).reshape(h.shape[0], -1)
         out = self.o_proj(attended)
         h = h + rms_norm(out, self.post_attention_layernorm, self.eps)
-        return (h + self._mlp(h)) * self.layer_scalar.astype(h.dtype)
+        scale = self.layer_scalar if self.layer_scalar.dtype == h.dtype else self.layer_scalar.astype(h.dtype)
+        return _add_scale(h, self._mlp(h), scale)
 
 
 class Gemma4TextModel:
@@ -333,10 +344,20 @@ class Gemma4TextModel:
                 tables[key] = rotary_tables(positions, layer.spec.head_dim, base, frac, h.dtype)
 
         body_layers = self.layers[:-1] if prune_last else self.layers
+        # Pipeline up to 2 layers asynchronously on short/medium packs to hide Python dispatch overhead;
+        # keep strict per-layer evaluation on long packs (> MLP_CHUNK) so 32k peak memory never grows.
+        pipeline = h.shape[0] <= MLP_CHUNK
+        prev_h: mx.array | None = None
         for layer in body_layers:
             cos, sin = tables[(layer.spec.layer_type, layer.spec.head_dim)]
             h = layer.forward(h, cos, sin, plan, causal_global, self.config.sliding_window)
-            mx.eval(h)
+            if pipeline:
+                mx.async_eval(h)
+                if prev_h is not None:
+                    mx.eval(prev_h)
+                prev_h = h
+            else:
+                mx.eval(h)
 
         if prune_last:
             last = self.layers[-1]

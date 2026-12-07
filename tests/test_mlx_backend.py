@@ -546,7 +546,7 @@ def test_quantization_on_the_fly_and_offline_convert_round_trip(tmp_path, monkey
     # Verify non-quantized invariants: ONLY text decoder projections are QuantizedLinear
     for dec in (dec_disk, dec_fly):
         assert dec.text_model.embed_tokens.dtype == mx.bfloat16
-        assert dec.text_model.norm_weight.dtype == mx.bfloat16
+        assert dec.text_model.norm_weight.dtype == mx.float32
         assert dec.readout_weight.dtype == mx.float32
         for layer in dec.text_model.layers:
             assert isinstance(layer.q_proj, mlx_model.QuantizedLinear)
@@ -558,7 +558,7 @@ def test_quantization_on_the_fly_and_offline_convert_round_trip(tmp_path, monkey
             if layer.v_proj is not None:
                 assert isinstance(layer.v_proj, mlx_model.QuantizedLinear)
             assert layer.layer_scalar.dtype == mx.bfloat16
-            assert layer.input_layernorm.dtype == mx.bfloat16
+            assert layer.input_layernorm.dtype == mx.float32
         if unified:
             assert isinstance(dec.vision_model, mlx_vision.Gemma4UnifiedVisionEmbedder)
             assert isinstance(dec.vision_model.patch_dense, mlx_model.DenseLinear)
@@ -725,3 +725,16 @@ def test_chunked_mlp_matches_unchunked(tmp_path, monkeypatch):
     monkeypatch.setattr(mlx_model, "MLP_CHUNK", 5)
     chunked_logits = dec.question_logits([TEXT_REQUEST])[0]["go"]
     torch.testing.assert_close(chunked_logits, full_logits, atol=0.0, rtol=0.0)
+
+
+def test_window_mask_causal_fast_path_and_plan_mask_caching():
+    """``_window_mask`` uses ``'causal'`` whenever ``ck <= window`` (even for ``cq < ck``) and caches bool masks."""
+    cache: dict[tuple[int, int, int, int], mx.array] = {}
+    assert mlx_attn._window_mask(4, 4, 0, 8, cache) == "causal"
+    assert mlx_attn._window_mask(3, 6, 3, 8, cache) == "causal"
+    assert not cache
+
+    m1 = mlx_attn._window_mask(4, 10, 6, 6, cache)
+    m2 = mlx_attn._window_mask(4, 10, 6, 6, cache)
+    assert isinstance(m1, mx.array) and m1 is m2
+    assert len(cache) == 1

@@ -280,13 +280,22 @@ def _take_projection(weights: dict[str, mx.array], prefix: str, bits: int | None
     )
 
 
+def _as_fp32(tensor: mx.array) -> mx.array:
+    out = tensor if tensor.dtype == mx.float32 else tensor.astype(mx.float32)
+    mx.eval(out)
+    return out
+
+
 def _build_text_model(text_cfg: TextConfig, weights: dict[str, mx.array], bits: int | None,
                       group_size: int) -> Gemma4TextModel:
     embed_tokens = weights.pop(f"{TEXT_PREFIX}embed_tokens.weight")
-    norm_weight = weights.pop(f"{TEXT_PREFIX}norm.weight")
+    act_dtype = embed_tokens.dtype
+    norm_weight = _as_fp32(weights.pop(f"{TEXT_PREFIX}norm.weight"))
     layers: list[DecoderLayer] = []
     for i, spec in enumerate(text_cfg.layers):
         p = f"{TEXT_PREFIX}layers.{i}"
+        scalar = weights.pop(f"{p}.layer_scalar").astype(act_dtype)
+        mx.eval(scalar)
         layers.append(DecoderLayer(
             spec=spec,
             n_heads=text_cfg.num_attention_heads,
@@ -295,16 +304,16 @@ def _build_text_model(text_cfg: TextConfig, weights: dict[str, mx.array], bits: 
             k_proj=_take_projection(weights, f"{p}.self_attn.k_proj", bits, group_size),
             v_proj=None if spec.use_k_eq_v else _take_projection(weights, f"{p}.self_attn.v_proj", bits, group_size),
             o_proj=_take_projection(weights, f"{p}.self_attn.o_proj", bits, group_size),
-            q_norm=weights.pop(f"{p}.self_attn.q_norm.weight"),
-            k_norm=weights.pop(f"{p}.self_attn.k_norm.weight"),
+            q_norm=_as_fp32(weights.pop(f"{p}.self_attn.q_norm.weight")),
+            k_norm=_as_fp32(weights.pop(f"{p}.self_attn.k_norm.weight")),
             gate_proj=_take_projection(weights, f"{p}.mlp.gate_proj", bits, group_size),
             up_proj=_take_projection(weights, f"{p}.mlp.up_proj", bits, group_size),
             down_proj=_take_projection(weights, f"{p}.mlp.down_proj", bits, group_size),
-            input_layernorm=weights.pop(f"{p}.input_layernorm.weight"),
-            post_attention_layernorm=weights.pop(f"{p}.post_attention_layernorm.weight"),
-            pre_feedforward_layernorm=weights.pop(f"{p}.pre_feedforward_layernorm.weight"),
-            post_feedforward_layernorm=weights.pop(f"{p}.post_feedforward_layernorm.weight"),
-            layer_scalar=weights.pop(f"{p}.layer_scalar"),
+            input_layernorm=_as_fp32(weights.pop(f"{p}.input_layernorm.weight")),
+            post_attention_layernorm=_as_fp32(weights.pop(f"{p}.post_attention_layernorm.weight")),
+            pre_feedforward_layernorm=_as_fp32(weights.pop(f"{p}.pre_feedforward_layernorm.weight")),
+            post_feedforward_layernorm=_as_fp32(weights.pop(f"{p}.post_feedforward_layernorm.weight")),
+            layer_scalar=scalar,
         ))
     return Gemma4TextModel(text_cfg, embed_tokens, layers, norm_weight)
 

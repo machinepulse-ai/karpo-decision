@@ -100,7 +100,7 @@ class MLXDecider(Decider):
         mx.eval(raw_logits)
         flat = torch.from_numpy(np.array(raw_logits, copy=True))
 
-        # Free temporary Metal buffers so varying sequence lengths do not accumulate cached gigabytes.
+        # Free temporary Metal buffers between packs so varying sequence lengths do not accumulate gigabytes.
         del raw_logits, hidden, image_features, input_ids, positions, plan
         mx.clear_cache()
 

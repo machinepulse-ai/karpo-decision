@@ -24,6 +24,14 @@ from .templates import template
 DEFAULT_MAX_LENGTH = 32_768
 #: Tokens per packed forward pass. A sequence longer than this runs alone.
 DEFAULT_TOKEN_BUDGET = 32_768
+#: Supported inference backends for ``Decider.from_pretrained``.
+BACKEND_TORCH = "torch"
+BACKEND_MLX = "mlx"
+BACKENDS = (BACKEND_TORCH, BACKEND_MLX)
+#: Supported quantization bit widths and group sizes for ``backend="mlx"``.
+MLX_QUANTIZE_BITS = (4, 8)
+MLX_GROUP_SIZES = (32, 64, 128)
+MLX_INSTALL_EXTRA = "karpo-decision[mlx]"
 
 
 class Decider:
@@ -34,13 +42,32 @@ class Decider:
         self.encoder = Encoder(ckpt.processor, ckpt.config.codes, template(ckpt.config.template), ckpt.config.marker)
         self.model = ckpt.family.Packed(ckpt.backbone, ckpt.config.attention).eval()
         self.readout = ckpt.readout.eval()
+        self.backend = BACKEND_TORCH
         self.device = next(ckpt.backbone.parameters()).device
         self.max_length = max_length
         self.token_budget = token_budget
 
     @classmethod
-    def from_pretrained(cls, directory: str | Path, device: str = "cuda", **kwargs: Any) -> Decider:
-        return cls(checkpoints.load(directory, device), **kwargs)
+    def from_pretrained(cls, directory: str | Path, device: str = "cuda", *, backend: str = BACKEND_TORCH,
+                        quantize_bits: int | None = None, group_size: int | None = None, **kwargs: Any) -> Decider:
+        if backend not in BACKENDS:
+            raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+        if backend == BACKEND_TORCH:
+            if quantize_bits is not None or group_size is not None:
+                raise ValueError(f"quantize_bits and group_size are only supported for backend={BACKEND_MLX!r}")
+            return cls(checkpoints.load(directory, device), **kwargs)
+        if quantize_bits is not None and quantize_bits not in MLX_QUANTIZE_BITS:
+            raise ValueError(f"quantize_bits must be None or one of {MLX_QUANTIZE_BITS}, got {quantize_bits!r}")
+        if group_size is not None and group_size not in MLX_GROUP_SIZES:
+            raise ValueError(f"group_size must be None or one of {MLX_GROUP_SIZES}, got {group_size!r}")
+        try:
+            import mlx.core  # noqa: F401
+        except ImportError as error:
+            raise ImportError(f"backend={BACKEND_MLX!r} requires MLX on Apple Silicon; install with: "
+                              f"pip install '{MLX_INSTALL_EXTRA}'") from error
+        from .backends import mlx as mlx_backend
+
+        return mlx_backend.load(directory, quantize_bits=quantize_bits, group_size=group_size, **kwargs)
 
     # ---------------------------------------------------------------- public API
 

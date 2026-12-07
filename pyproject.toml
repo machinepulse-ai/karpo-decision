@@ -27,6 +27,8 @@ qwen = ["flash-linear-attention>=0.5.2"]
 # (sliding layers, head size 256, its generic d256 backward); without them the memory-efficient / FA2 paths serve.
 blackwell = ["nvidia-cudnn-frontend==1.32.1", "nvidia-cutlass-dsl==4.8.1", "apache-tvm-ffi==0.1.15.post2",
              "flash-attn-4==4.0.0b37", "quack-kernels==0.6.5", "torch-c-dlpack-ext==0.1.5", "einops>=0.8"]
+# Native Apple Silicon backend for Gemma 4 checkpoints (12B and 31B, text and images).
+mlx = ["mlx>=0.30; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 dev = ["pytest>=8", "ruff>=0.8", "typesafe-sdk[zstd]>=0.7.5"]
 
 [tool.hatch.build.targets.wheel]

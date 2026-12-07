@@ -33,7 +33,7 @@ import torch
 from decision_index.engines import Engine, Unsupported
 
 from ..assets import AssetError
-from ..decider import DEFAULT_MAX_LENGTH, Decider
+from ..decider import BACKEND_MLX, BACKEND_TORCH, DEFAULT_MAX_LENGTH, Decider
 from ..encoding import ImageError, LengthError, PlacementError, TextOnlyError
 from ..families.gemma import vision
 from ..families.gemma.triton_attention import enable as enable_attention
@@ -56,26 +56,39 @@ class DecisionIndexEngine(Engine):
 
     def __init__(self, checkpoint: str, view: str = "joint", max_length: int = DEFAULT_MAX_LENGTH,
                  device: str = "cuda", fp8: bool = False, triton_attention: bool = False, graphs: bool = False,
-                 image_root: str | None = None, **options: Any) -> None:
+                 image_root: str | None = None, backend: str = BACKEND_TORCH, quantize_bits: int | None = None,
+                 group_size: int | None = None, **options: Any) -> None:
         super().__init__(checkpoint=checkpoint, view=view, max_length=max_length, device=device, fp8=fp8,
-                         triton_attention=triton_attention, graphs=graphs, image_root=image_root, **options)
+                         triton_attention=triton_attention, graphs=graphs, image_root=image_root,
+                         backend=backend, quantize_bits=quantize_bits, group_size=group_size, **options)
         if view not in VIEWS:
             raise ValueError(f"view must be one of {VIEWS}")
         for name, value in ((FP8, fp8), (TRITON_ATTENTION, triton_attention), (GRAPHS, graphs)):
             if not isinstance(value, bool):
                 raise ValueError(f"{name} must be true or false, not {value!r}")
-        require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs)
-        qwen = backbone_type(checkpoint) == QWEN
-        if torch.device(device).index is not None:
-            torch.cuda.set_device(torch.device(device))
-        decider = Decider.from_pretrained(checkpoint, device=device, max_length=int(max_length))
-        if fp8:
-            (qwen_fp8.quantize if qwen else quantize)(decider.model)
-        if triton_attention:
-            enable_attention(decider.model, decider.max_length)
-        if fp8 and not qwen:
-            decider.decide(gemma_graphs.WARMUP_REQUEST)  # the fused kernels compile on it with or without graphs
-        captured = graphs and (qwen_graphs.fast if qwen else gemma_graphs.fast)(decider)
+        if backend == BACKEND_TORCH:
+            if quantize_bits is not None or group_size is not None:
+                raise ValueError(f"quantize_bits and group_size are only supported for backend={BACKEND_MLX!r}")
+            require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs)
+            qwen = backbone_type(checkpoint) == QWEN
+            if torch.device(device).index is not None:
+                torch.cuda.set_device(torch.device(device))
+            decider = Decider.from_pretrained(checkpoint, device=device, max_length=int(max_length))
+            if fp8:
+                (qwen_fp8.quantize if qwen else quantize)(decider.model)
+            if triton_attention:
+                enable_attention(decider.model, decider.max_length)
+            if fp8 and not qwen:
+                decider.decide(gemma_graphs.WARMUP_REQUEST)  # the fused kernels compile on it with or without graphs
+            captured = graphs and (qwen_graphs.fast if qwen else gemma_graphs.fast)(decider)
+        else:
+            require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs, backend=backend)
+            bits = None if quantize_bits is None else int(quantize_bits)
+            gs = None if group_size is None else int(group_size)
+            decider = Decider.from_pretrained(checkpoint, device=device, max_length=int(max_length), backend=backend,
+                                              quantize_bits=bits, group_size=gs)
+            captured = False
+        self.backend = backend
         self.decider = decider
         self.view = view
         self.image_root = image_root
@@ -120,9 +133,18 @@ class DecisionIndexEngine(Engine):
         return response, {"image_pixels": pixels, "image_tokens": tokens}
 
     def runtime(self) -> dict[str, Any]:
+        if self.backend == BACKEND_MLX:
+            return {"backend": BACKEND_MLX, "path": self.path, "kernels": self.kernels, "view": self.view,
+                    "max_length": self.decider.max_length,
+                    **{name: version(name) for name in ("mlx", "torch", "transformers")}}
         return {"gpu": torch.cuda.get_device_name(), "path": self.path, "kernels": self.kernels, "view": self.view,
                 "max_length": self.decider.max_length,
                 **{name: version(name) for name in ("torch", "transformers")}}
 
     def synchronize(self) -> None:
+        if self.backend == BACKEND_MLX:
+            import mlx.core as mx
+
+            mx.synchronize()
+            return
         torch.cuda.synchronize()

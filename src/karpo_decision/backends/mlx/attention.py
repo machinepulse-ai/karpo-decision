@@ -30,6 +30,12 @@ SLIDING_CHUNK = 512
 GLOBAL_CHUNK = 1024
 #: Score-matrix byte threshold above which a chunk is evaluated immediately to bound peak memory.
 SCORES_AT_ONCE = 64 * 1024 * 1024
+CAUSAL_MASK = "causal"
+ATTENTION_SCALE = 1.0
+SHARED_SEGMENT_ID = 0
+CAUSAL_PREFIX_MULTIPLIER = 2
+SHARED_DOMINANCE_FACTOR = 2
+KV_TENSOR_COUNT = 2
 
 
 @dataclass(frozen=True)
@@ -91,7 +97,7 @@ def _window_mask(cq: int, ck: int, shift: int, window: int,
     # When ck <= window and queries are bottom-right aligned, every j >= 0 satisfies j > i - window,
     # so MLX's fused bottom-right ``"causal"`` SDPA kernel matches identically without allocating a bool mask.
     if ck <= window and shift == ck - cq:
-        return "causal"
+        return CAUSAL_MASK
     key = (cq, ck, shift, window)
     cached = cache.get(key)
     if cached is not None:
@@ -115,11 +121,11 @@ def _sliding_contiguous(query: mx.array, key: mx.array, value: mx.array, q_start
     # Fast path: the first up to min(window, 2 * SLIDING_CHUNK) tokens from k_floor fit inside a single
     # bottom-right causal SDPA call without constructing an explicit sliding boolean mask.
     if start == k_floor and start < q_end:
-        prefix_end = min(q_end, k_floor + min(window, 2 * SLIDING_CHUNK))
+        prefix_end = min(q_end, k_floor + min(window, CAUSAL_PREFIX_MULTIPLIER * SLIDING_CHUNK))
         cq = prefix_end - start
         part = mx.fast.scaled_dot_product_attention(
             query[:, :, start:prefix_end, :], key[:, :, k_floor:prefix_end, :], value[:, :, k_floor:prefix_end, :],
-            scale=1.0, mask="causal",
+            scale=ATTENTION_SCALE, mask=CAUSAL_MASK,
         )
         _maybe_eval(part, n_heads, cq, cq)
         parts.append(part)
@@ -131,7 +137,7 @@ def _sliding_contiguous(query: mx.array, key: mx.array, value: mx.array, q_start
         cq, ck = end - pos, hi - lo
         mask = _window_mask(cq, ck, ck - cq, window, cache)
         part = mx.fast.scaled_dot_product_attention(
-            query[:, :, pos:end, :], key[:, :, lo:hi, :], value[:, :, lo:hi, :], scale=1.0, mask=mask
+            query[:, :, pos:end, :], key[:, :, lo:hi, :], value[:, :, lo:hi, :], scale=ATTENTION_SCALE, mask=mask
         )
         _maybe_eval(part, n_heads, cq, ck)
         parts.append(part)
@@ -174,7 +180,7 @@ def sliding_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBlo
                 ck = kk.shape[2]
                 mask = _window_mask(cq, ck, ck - cq, window, plan.window_masks)
                 part = mx.fast.scaled_dot_product_attention(
-                    query[:, :, b_start + offset:b_start + stop, :], kk, vv, scale=1.0, mask=mask
+                    query[:, :, b_start + offset:b_start + stop, :], kk, vv, scale=ATTENTION_SCALE, mask=mask
                 )
                 _maybe_eval(part, n_heads, cq, ck)
                 parts.append(part)
@@ -201,12 +207,13 @@ def _global_chunked(query: mx.array, key: mx.array, value: mx.array, causal: boo
         if causal:
             ck = end + shift
             part = mx.fast.scaled_dot_product_attention(
-                query[:, :, start:end, :], key[:, :, :ck, :], value[:, :, :ck, :], scale=1.0, mask="causal"
+                query[:, :, start:end, :], key[:, :, :ck, :], value[:, :, :ck, :],
+                scale=ATTENTION_SCALE, mask=CAUSAL_MASK,
             )
         else:
             ck = lk
             part = mx.fast.scaled_dot_product_attention(
-                query[:, :, start:end, :], key, value, scale=1.0, mask=None
+                query[:, :, start:end, :], key, value, scale=ATTENTION_SCALE, mask=None
             )
         _maybe_eval(part, n_heads, cq, ck)
         parts.append(part)
@@ -245,7 +252,7 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
         shared_len = seq.shared_end - seq.start
         max_branch = max(be - bs for bs, be in seq.branches[1:])
         seq_len = seq.end - seq.start
-        if seq_len <= 2 * (shared_len + max_branch):
+        if seq_len <= SHARED_DOMINANCE_FACTOR * (shared_len + max_branch):
             rem_start, rem_end = seq.branches[1][0], seq.end
             seq_segs = plan.segments[seq.start:seq.end]
             for q_lo in range(rem_start, rem_end, GLOBAL_CHUNK):
@@ -258,7 +265,7 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
                 if mask is None:
                     qs = plan.segments[q_lo:q_hi][:, None]
                     ks = seq_segs[:ck][None, :]
-                    ok = (ks == 0) | (ks == qs)
+                    ok = (ks == SHARED_SEGMENT_ID) | (ks == qs)
                     if causal:
                         q_pos = np.arange(q_lo, q_hi, dtype=np.int32)[:, None]
                         k_pos = np.arange(seq.start, k_hi, dtype=np.int32)[None, :]
@@ -268,7 +275,7 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
                     plan.global_masks[mkey] = mask
                 part = mx.fast.scaled_dot_product_attention(
                     query[:, :, q_lo:q_hi, :], key[:, :, seq.start:k_hi, :], value[:, :, seq.start:k_hi, :],
-                    scale=1.0, mask=mask
+                    scale=ATTENTION_SCALE, mask=mask
                 )
                 _maybe_eval(part, n_heads, cq, ck)
                 parts.append(part)
@@ -279,7 +286,7 @@ def global_attend(query: mx.array, key: mx.array, value: mx.array, plan: MLXBloc
                 kk = mx.concatenate([k_shared, key[:, :, bs:be, :]], axis=2)
                 vv = mx.concatenate([v_shared, value[:, :, bs:be, :]], axis=2)
                 branch_parts = _global_chunked(query[:, :, bs:be, :], kk, vv, causal)
-                if kk.nbytes * 2 > SCORES_AT_ONCE:
+                if kk.nbytes * KV_TENSOR_COUNT > SCORES_AT_ONCE:
                     mx.eval(*branch_parts)
                 parts.extend(branch_parts)
                 del kk, vv
@@ -299,7 +306,7 @@ def global_attend_markers(query_markers: mx.array, key: mx.array, value: mx.arra
                 query_markers[:, :, m_lo:m_hi, :],
                 key[:, :, seq.start:seq.end, :],
                 value[:, :, seq.start:seq.end, :],
-                scale=1.0,
+                scale=ATTENTION_SCALE,
                 mask=None,
             )
             _maybe_eval(part, n_heads, m_hi - m_lo, seq.end - seq.start)
@@ -328,7 +335,7 @@ def global_attend_markers(query_markers: mx.array, key: mx.array, value: mx.arra
                 query_markers[:, :, m_lo + offset:m_lo + stop, :],
                 k_seq,
                 v_seq,
-                scale=1.0,
+                scale=ATTENTION_SCALE,
                 mask=mask,
             )
             _maybe_eval(part, n_heads, cq, seq_len)

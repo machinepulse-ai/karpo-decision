@@ -16,7 +16,39 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from .model import DenseLinear, apply_rope, gelu_mul, layer_norm, rms_norm
+from .model import (
+    DEFAULT_RMS_NORM_EPS,
+    MODEL_TYPE_GEMMA4,
+    MODEL_TYPE_GEMMA4_UNIFIED,
+    DenseLinear,
+    apply_rope,
+    gelu_mul,
+    layer_norm,
+    rms_norm,
+)
+
+RGB_CHANNELS = 3
+VISION_ROPE_TYPE = "axial"
+DEFAULT_VISION_ROPE_THETA = 100.0
+PATCH_SCALE_FACTOR = 2.0
+PATCH_SCALE_CENTER = 0.5
+PAD_POSITION_ID = -1
+VISION_ATTENTION_SCALE = 1.0
+REQUIRED_VISION_TOWER_FIELDS = (
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "patch_size",
+    "pooling_kernel_size",
+    "position_embedding_size",
+)
+REQUIRED_UNIFIED_VISION_FIELDS = (
+    "patch_size",
+    "pooling_kernel_size",
+    "mm_embed_dim",
+    "mm_posemb_size",
+)
 
 
 @dataclass(frozen=True)
@@ -49,7 +81,7 @@ class UnifiedVisionConfig:
 
     @property
     def patch_dim(self) -> int:
-        return 3 * (self.patch_size * self.pooling_kernel_size) ** 2
+        return RGB_CHANNELS * (self.patch_size * self.pooling_kernel_size) ** 2
 
 
 def parse_vision_config(config_dict: dict[str, Any]) -> VisionTowerConfig | UnifiedVisionConfig | None:
@@ -59,39 +91,45 @@ def parse_vision_config(config_dict: dict[str, Any]) -> VisionTowerConfig | Unif
         return None
     text_hidden = int(config_dict["text_config"]["hidden_size"])
     model_type = config_dict.get("model_type")
-    if model_type == "gemma4":
+    if model_type == MODEL_TYPE_GEMMA4:
+        missing = [k for k in REQUIRED_VISION_TOWER_FIELDS if vcfg.get(k) is None]
+        if missing:
+            raise ValueError(f"vision_config is missing required fields: {', '.join(missing)}")
         rope_params = vcfg.get("rope_parameters") or {}
-        rope_type = rope_params.get("rope_type", "axial")
-        if rope_type != "axial":
-            raise ValueError(f"Gemma 4 vision encoder supports only axial RoPE, not {rope_type!r}")
-        num_heads = int(vcfg.get("num_attention_heads", 12))
-        hidden_size = int(vcfg.get("hidden_size", 768))
+        rope_type = rope_params.get("rope_type", VISION_ROPE_TYPE)
+        if rope_type != VISION_ROPE_TYPE:
+            raise ValueError(f"Gemma 4 vision encoder supports only {VISION_ROPE_TYPE} RoPE, not {rope_type!r}")
+        num_heads = int(vcfg["num_attention_heads"])
+        hidden_size = int(vcfg["hidden_size"])
         head_dim = int(vcfg.get("head_dim") or hidden_size // num_heads)
         return VisionTowerConfig(
             hidden_size=hidden_size,
-            intermediate_size=int(vcfg.get("intermediate_size", 3072)),
-            num_hidden_layers=int(vcfg.get("num_hidden_layers", 16)),
+            intermediate_size=int(vcfg["intermediate_size"]),
+            num_hidden_layers=int(vcfg["num_hidden_layers"]),
             num_attention_heads=num_heads,
             num_key_value_heads=int(vcfg.get("num_key_value_heads", num_heads)),
             head_dim=head_dim,
-            patch_size=int(vcfg.get("patch_size", 16)),
-            pooling_kernel_size=int(vcfg.get("pooling_kernel_size", 3)),
-            position_embedding_size=int(vcfg.get("position_embedding_size", 10 * 1024)),
-            rms_norm_eps=float(vcfg.get("rms_norm_eps", 1e-6)),
-            rope_theta=float(rope_params.get("rope_theta", 100.0)),
+            patch_size=int(vcfg["patch_size"]),
+            pooling_kernel_size=int(vcfg["pooling_kernel_size"]),
+            position_embedding_size=int(vcfg["position_embedding_size"]),
+            rms_norm_eps=float(vcfg.get("rms_norm_eps", DEFAULT_RMS_NORM_EPS)),
+            rope_theta=float(rope_params.get("rope_theta", DEFAULT_VISION_ROPE_THETA)),
             standardize=bool(vcfg.get("standardize", False)),
             use_clipped_linears=bool(vcfg.get("use_clipped_linears", False)),
             text_hidden_size=text_hidden,
         )
-    if model_type == "gemma4_unified":
-        mm_embed_dim = int(vcfg.get("mm_embed_dim", 3840))
+    if model_type == MODEL_TYPE_GEMMA4_UNIFIED:
+        missing = [k for k in REQUIRED_UNIFIED_VISION_FIELDS if vcfg.get(k) is None]
+        if missing:
+            raise ValueError(f"vision_config is missing required fields: {', '.join(missing)}")
+        mm_embed_dim = int(vcfg["mm_embed_dim"])
         return UnifiedVisionConfig(
-            patch_size=int(vcfg.get("patch_size", 16)),
-            pooling_kernel_size=int(vcfg.get("pooling_kernel_size", 3)),
+            patch_size=int(vcfg["patch_size"]),
+            pooling_kernel_size=int(vcfg["pooling_kernel_size"]),
             mm_embed_dim=mm_embed_dim,
-            mm_posemb_size=int(vcfg.get("mm_posemb_size", 1120)),
+            mm_posemb_size=int(vcfg["mm_posemb_size"]),
             output_proj_dims=int(vcfg.get("output_proj_dims", mm_embed_dim)),
-            rms_norm_eps=float(vcfg.get("rms_norm_eps", 1e-6)),
+            rms_norm_eps=float(vcfg.get("rms_norm_eps", DEFAULT_RMS_NORM_EPS)),
             text_hidden_size=text_hidden,
         )
     raise ValueError(f"unsupported model_type for vision: {model_type!r}")
@@ -151,7 +189,7 @@ class VisionEncoderLayer:
         v = rms_norm(self.v_proj(x).reshape(bsz, seqlen, self.n_kv_heads, self.head_dim), None, self.eps)
         v = v.transpose(0, 2, 1, 3)
 
-        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask=mask)
+        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=VISION_ATTENTION_SCALE, mask=mask)
         attn = self.o_proj(attn.transpose(0, 2, 1, 3).reshape(bsz, seqlen, -1))
         h = h + rms_norm(attn, self.post_attention_layernorm, self.eps)
 
@@ -187,7 +225,7 @@ class Gemma4VisionTower:
 
     def _patch_embed(self, pixel_values: mx.array, pos_ids: mx.array, padding: mx.array | None) -> mx.array:
         dtype = self.input_proj.weight.dtype
-        scaled = (2.0 * (pixel_values.astype(mx.float32) - 0.5)).astype(dtype)
+        scaled = (PATCH_SCALE_FACTOR * (pixel_values.astype(mx.float32) - PATCH_SCALE_CENTER)).astype(dtype)
         hidden = self.input_proj(scaled)
         clamped = mx.maximum(pos_ids, 0)
         pos_emb = self.position_embedding_table[0][clamped[..., 0]] + self.position_embedding_table[1][clamped[..., 1]]
@@ -201,7 +239,7 @@ class Gemma4VisionTower:
         k_sq = k * k
         total_patches = pos_np.shape[0]
         output_length = total_patches // k_sq
-        valid_mask = (pos_np != -1).all(axis=-1)
+        valid_mask = (pos_np != PAD_POSITION_ID).all(axis=-1)
         valid_idx = np.flatnonzero(valid_mask)
         n_valid = int(valid_idx.size)
         if n_valid == 0:
@@ -280,7 +318,7 @@ class Gemma4UnifiedVisionEmbedder:
 
     def embed(self, pixel_values: np.ndarray, image_position_ids: np.ndarray) -> mx.array:
         """``(total_soft_tokens, text_hidden)`` for merged patches ``(B, P, patch_dim)`` and ``(B, P, 2)``."""
-        non_pad = (image_position_ids != -1).all(axis=-1)
+        non_pad = (image_position_ids != PAD_POSITION_ID).all(axis=-1)
         valid_pixels = pixel_values[non_pad]
         valid_pos = image_position_ids[non_pad]
         dtype = self.patch_dense.weight.dtype
@@ -294,8 +332,8 @@ class Gemma4UnifiedVisionEmbedder:
 
         pos = mx.array(valid_pos.astype(np.int32))
         clamped = mx.maximum(pos, 0)
-        valid_x = (pos[:, 0] != -1).astype(self.pos_embedding.dtype)[:, None]
-        valid_y = (pos[:, 1] != -1).astype(self.pos_embedding.dtype)[:, None]
+        valid_x = (pos[:, 0] != PAD_POSITION_ID).astype(self.pos_embedding.dtype)[:, None]
+        valid_y = (pos[:, 1] != PAD_POSITION_ID).astype(self.pos_embedding.dtype)[:, None]
         pos_embs = self.pos_embedding[clamped[:, 0], 0] * valid_x + self.pos_embedding[clamped[:, 1], 1] * valid_y
         h = layer_norm(h + pos_embs, self.pos_norm_w, self.pos_norm_b)
 
@@ -345,7 +383,7 @@ def see_whole(out: mx.array, query: mx.array, key: mx.array, value: mx.array, pl
         q = query[:, :, s:e, :]
         kk = key[:, :, key_rows, :]
         vv = value[:, :, key_rows, :]
-        seen = mx.fast.scaled_dot_product_attention(q, kk, vv, scale=1.0, mask=mask)
+        seen = mx.fast.scaled_dot_product_attention(q, kk, vv, scale=VISION_ATTENTION_SCALE, mask=mask)
         parts.append(seen)
     updated = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
     out[:, :, plan.rows, :] = updated.astype(out.dtype)

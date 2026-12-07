@@ -738,3 +738,13 @@ def test_window_mask_causal_fast_path_and_plan_mask_caching():
     m2 = mlx_attn._window_mask(4, 10, 6, 6, cache)
     assert isinstance(m1, mx.array) and m1 is m2
     assert len(cache) == 1
+
+
+def test_parse_vision_config_requires_architecture_fields():
+    """Missing required vision fields fail fast instead of silently falling back to mismatched defaults."""
+    with pytest.raises(ValueError, match="missing required fields"):
+        mlx_vision.parse_vision_config({"model_type": "gemma4", "text_config": {"hidden_size": 32},
+                                        "vision_config": {"hidden_size": 16}})
+    with pytest.raises(ValueError, match="missing required fields"):
+        mlx_vision.parse_vision_config({"model_type": "gemma4_unified", "text_config": {"hidden_size": 32},
+                                        "vision_config": {"patch_size": 16}})

@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from ...config import DecisionConfig
-from ...decider import DEFAULT_MAX_LENGTH, DEFAULT_TOKEN_BUDGET, Decider
+from ...decider import BACKEND_MLX, DEFAULT_MAX_LENGTH, DEFAULT_TOKEN_BUDGET, Decider
 from ...encoding import Encoded, Encoder
 from ...families import gemma
 from ...model.packed import pack
@@ -20,7 +20,7 @@ from ...model.readout import per_question
 from ...templates import template
 from .attention import build_plan
 from .vision import plan_images
-from .weights import is_mlx_directory, load_model
+from .weights import PARTIAL_SUFFIX, TOKENIZER_FILE, is_mlx_directory, load_model
 
 
 class MLXDecider(Decider):
@@ -30,8 +30,9 @@ class MLXDecider(Decider):
                  token_budget: int = DEFAULT_TOKEN_BUDGET, quantize_bits: int | None = None,
                  group_size: int | None = None) -> None:
         self.directory = Path(directory)
-        if self.directory.name.endswith(".partial"):
-            raise ValueError(f"{self.directory} is an unfinished .partial conversion directory and cannot be loaded")
+        if self.directory.name.endswith(PARTIAL_SUFFIX):
+            raise ValueError(f"{self.directory} is an unfinished {PARTIAL_SUFFIX} conversion directory "
+                             "and cannot be loaded")
         self.config = DecisionConfig.load(self.directory)
         if self.config.template not in gemma.TEMPLATES:
             raise ValueError(f"MLX backend supports Gemma block templates ({', '.join(gemma.TEMPLATES)}), "
@@ -40,7 +41,7 @@ class MLXDecider(Decider):
         weights_dir = self.directory if is_mlx_directory(self.directory) else (
             Path(self.config.backbone) if self.config.backbone else self.directory
         )
-        proc_dir = self.directory if (self.directory / "tokenizer.json").exists() else weights_dir
+        proc_dir = self.directory if (self.directory / TOKENIZER_FILE).exists() else weights_dir
         processor = gemma.load_processor(proc_dir, self.config.max_pixels)
         if processor.vision is None:
             # An untrained checkpoint's tokenizer directory may lack config.json; read vision config from weights_dir.
@@ -56,8 +57,8 @@ class MLXDecider(Decider):
         )
         self.logit_cap = self.text_model.config.final_logit_softcapping
         self.image_token_id: int | None = processor.vision.tokens.soft if processor.vision is not None else None
-        self.backend = "mlx"
-        self.device = "mlx"
+        self.backend = BACKEND_MLX
+        self.device = BACKEND_MLX
         self.ckpt = None
         self.model = self.text_model
         self.readout = self.readout_weight

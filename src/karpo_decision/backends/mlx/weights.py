@@ -41,6 +41,7 @@ from .model import (
     parse_text_config,
 )
 from .vision import (
+    RGB_CHANNELS,
     ClippableLinear,
     Gemma4UnifiedVisionEmbedder,
     Gemma4VisionTower,
@@ -53,9 +54,25 @@ from .vision import (
 
 MLX_CONFIG_FILE = "mlx_config.json"
 MLX_FORMAT_VERSION = 1
+HF_CONFIG_FILE = "config.json"
+TOKENIZER_FILE = "tokenizer.json"
+TOKENIZER_CONFIG_FILE = "tokenizer_config.json"
+HF_SHARD_GLOB = "model-*.safetensors"
 WEIGHTS_GLOB = "weights-*.safetensors"
+PARTIAL_SUFFIX = ".partial"
 TEXT_PREFIX = "language_model."
 IGNORED_AUDIO_PREFIXES = ("audio_tower.", "embed_audio.")
+DECODER_PROJECTION_PARTS = 6
+BITS_PER_UINT32 = 32
+WEIGHT_SUFFIX = "weight"
+SCALES_SUFFIX = "scales"
+BIASES_SUFFIX = "biases"
+MLX_META_REQUIRED_KEYS = ("format_version", "bits", "group_size", "files")
+MODE_PREQUANTIZED = "prequantized"
+MODE_QUANTIZED_ON_THE_FLY = "quantized-on-the-fly"
+MODE_BF16 = "bf16"
+LAYER_NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
+CLIP_BOUNDS = ("input_min", "input_max", "output_min", "output_max")
 
 
 def is_mlx_directory(directory: Path) -> bool:
@@ -70,23 +87,23 @@ def is_ignored_audio(name: str) -> bool:
 
 def is_text_projection(name: str) -> bool:
     """Whether ``name`` is a decoder layer linear projection (the only tensors eligible for quantization)."""
-    if not name.startswith(f"{TEXT_PREFIX}layers.") or not name.endswith(".weight"):
+    if not name.startswith(f"{TEXT_PREFIX}layers.") or not name.endswith(f".{WEIGHT_SUFFIX}"):
         return False
     parts = name.split(".")
-    return len(parts) == 6 and parts[-2] in PROJECTIONS
+    return len(parts) == DECODER_PROJECTION_PARTS and parts[-2] in PROJECTIONS
 
 
 def _proj_shapes(prefix: str, out_dim: int, in_dim: int, bits: int | None,
                  group_size: int) -> dict[str, tuple[int, ...]]:
     if bits is None:
-        return {f"{prefix}.weight": (out_dim, in_dim)}
+        return {f"{prefix}.{WEIGHT_SUFFIX}": (out_dim, in_dim)}
     if in_dim % group_size != 0:
         raise ValueError(f"projection {prefix} input dim {in_dim} is not divisible by group_size {group_size}")
-    pack_factor = 32 // bits
+    pack_factor = BITS_PER_UINT32 // bits
     return {
-        f"{prefix}.weight": (out_dim, in_dim // pack_factor),
-        f"{prefix}.scales": (out_dim, in_dim // group_size),
-        f"{prefix}.biases": (out_dim, in_dim // group_size),
+        f"{prefix}.{WEIGHT_SUFFIX}": (out_dim, in_dim // pack_factor),
+        f"{prefix}.{SCALES_SUFFIX}": (out_dim, in_dim // group_size),
+        f"{prefix}.{BIASES_SUFFIX}": (out_dim, in_dim // group_size),
     }
 
 
@@ -106,8 +123,7 @@ def expected_tensors(text_cfg: TextConfig, vision_cfg: VisionTowerConfig | Unifi
     for i, spec in enumerate(text_cfg.layers):
         p = f"{TEXT_PREFIX}layers.{i}"
         expected[f"{p}.layer_scalar"] = (1,)
-        for norm in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
-                     "post_feedforward_layernorm"):
+        for norm in LAYER_NORMS:
             expected[f"{p}.{norm}.weight"] = (h,)
         expected[f"{p}.self_attn.q_norm.weight"] = (spec.head_dim,)
         expected[f"{p}.self_attn.k_norm.weight"] = (spec.head_dim,)
@@ -124,15 +140,14 @@ def expected_tensors(text_cfg: TextConfig, vision_cfg: VisionTowerConfig | Unifi
     if isinstance(vision_cfg, VisionTowerConfig):
         vh, vi, vhd = vision_cfg.hidden_size, vision_cfg.intermediate_size, vision_cfg.head_dim
         vnh, vnkv = vision_cfg.num_attention_heads, vision_cfg.num_key_value_heads
-        expected["vision_tower.patch_embedder.input_proj.weight"] = (vh, 3 * vision_cfg.patch_size ** 2)
+        expected["vision_tower.patch_embedder.input_proj.weight"] = (vh, RGB_CHANNELS * vision_cfg.patch_size ** 2)
         expected["vision_tower.patch_embedder.position_embedding_table"] = (2, vision_cfg.position_embedding_size, vh)
         if vision_cfg.standardize:
             expected["vision_tower.std_bias"] = (vh,)
             expected["vision_tower.std_scale"] = (vh,)
         for i in range(vision_cfg.num_hidden_layers):
             vp = f"vision_tower.encoder.layers.{i}"
-            for norm in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
-                         "post_feedforward_layernorm"):
+            for norm in LAYER_NORMS:
                 expected[f"{vp}.{norm}.weight"] = (vh,)
             expected[f"{vp}.self_attn.q_norm.weight"] = (vhd,)
             expected[f"{vp}.self_attn.k_norm.weight"] = (vhd,)
@@ -148,7 +163,7 @@ def expected_tensors(text_cfg: TextConfig, vision_cfg: VisionTowerConfig | Unifi
             for name, out_d, in_d in projs:
                 expected[f"{name}.linear.weight"] = (out_d, in_d)
                 if vision_cfg.use_clipped_linears:
-                    for bound in ("input_min", "input_max", "output_min", "output_max"):
+                    for bound in CLIP_BOUNDS:
                         expected[f"{name}.{bound}"] = ()
         expected["embed_vision.embedding_projection.weight"] = (vision_cfg.text_hidden_size, vh)
     elif isinstance(vision_cfg, UnifiedVisionConfig):
@@ -200,13 +215,13 @@ def hf_weight_files(weights_dir: Path) -> list[Path]:
         if absent:
             raise FileNotFoundError(f"{weights_dir} is missing weight shards: {', '.join(absent)}")
         return files
-    shards = sorted(weights_dir.glob("model-*.safetensors"))
+    shards = sorted(weights_dir.glob(HF_SHARD_GLOB))
     if shards:
         return shards
     single = weights_dir / SINGLE_FILE
     if single.is_file():
         return [single]
-    raise FileNotFoundError(f"{weights_dir} has neither {WEIGHTS_INDEX}, model-*.safetensors shards, nor {SINGLE_FILE}")
+    raise FileNotFoundError(f"{weights_dir} has neither {WEIGHTS_INDEX}, {HF_SHARD_GLOB} shards, nor {SINGLE_FILE}")
 
 
 def inspect_safetensors_headers(files: list[Path], *, ignore_audio: bool = False) -> dict[str, tuple[int, ...]]:
@@ -254,7 +269,7 @@ def load_readout(directory: Path, decision_config: DecisionConfig, hidden_size: 
 def _read_mlx_metadata(directory: Path) -> dict[str, Any]:
     path = directory / MLX_CONFIG_FILE
     meta = json.loads(path.read_text())
-    missing = [k for k in ("format_version", "bits", "group_size", "files") if k not in meta]
+    missing = [k for k in MLX_META_REQUIRED_KEYS if k not in meta]
     if missing:
         raise ValueError(f"{path} is missing required keys: {', '.join(missing)}")
     if meta["format_version"] != MLX_FORMAT_VERSION:
@@ -391,19 +406,19 @@ def load_model(directory: Path, decision_config: DecisionConfig, quantize_bits: 
                group_size: int | None = None,
                ) -> tuple[Gemma4TextModel, VisionModel | None, mx.array, dict[str, Any]]:
     """Load MLX text model, optional vision model, readout matrix, and metadata (all-or-nothing)."""
-    if directory.name.endswith(".partial"):
-        raise ValueError(f"{directory} is an unfinished .partial conversion directory and cannot be loaded")
+    if directory.name.endswith(PARTIAL_SUFFIX):
+        raise ValueError(f"{directory} is an unfinished {PARTIAL_SUFFIX} conversion directory and cannot be loaded")
     if quantize_bits is not None and quantize_bits not in SUPPORTED_BITS:
-        raise ValueError(f"quantize_bits must be None, 4, or 8, got {quantize_bits!r}")
+        raise ValueError(f"quantize_bits must be None or one of {SUPPORTED_BITS}, got {quantize_bits!r}")
     if group_size is not None and group_size not in SUPPORTED_GROUP_SIZES:
         raise ValueError(f"group_size must be one of {SUPPORTED_GROUP_SIZES}, got {group_size!r}")
 
     prequantized = is_mlx_directory(directory)
     weights_dir = directory if prequantized else (Path(decision_config.backbone) if decision_config.backbone
                                                   else directory)
-    config_path = weights_dir / "config.json"
+    config_path = weights_dir / HF_CONFIG_FILE
     if not config_path.is_file():
-        raise FileNotFoundError(f"{weights_dir} has no config.json")
+        raise FileNotFoundError(f"{weights_dir} has no {HF_CONFIG_FILE}")
     config_dict = json.loads(config_path.read_text())
     text_cfg = parse_text_config(config_dict, decision_config.attention)
     vision_cfg = parse_vision_config(config_dict)
@@ -444,7 +459,7 @@ def load_model(directory: Path, decision_config: DecisionConfig, quantize_bits: 
         for name, arr in weights.items():
             if is_text_projection(name) and arr.dtype != mx.uint32:
                 raise ValueError(f"{directory}: quantized projection {name} has dtype {arr.dtype}, expected uint32")
-        info = {"mode": "prequantized", "bits": bits, "group_size": gs, "model_type": text_cfg.model_type}
+        info = {"mode": MODE_PREQUANTIZED, "bits": bits, "group_size": gs, "model_type": text_cfg.model_type}
     else:
         bits = quantize_bits
         gs = DEFAULT_GROUP_SIZE if group_size is None else group_size
@@ -469,10 +484,10 @@ def load_model(directory: Path, decision_config: DecisionConfig, quantize_bits: 
                         packed, scales, biases = mx.quantize(tensor, group_size=gs, bits=bits)
                         mx.eval(packed, scales, biases)
                         del tensor
-                        stem = name.removesuffix("weight")
+                        stem = name.removesuffix(WEIGHT_SUFFIX)
                         weights[name] = packed
-                        weights[stem + "scales"] = scales
-                        weights[stem + "biases"] = biases
+                        weights[stem + SCALES_SUFFIX] = scales
+                        weights[stem + BIASES_SUFFIX] = biases
                     else:
                         mx.eval(tensor)
                         weights[name] = tensor
@@ -484,7 +499,7 @@ def load_model(directory: Path, decision_config: DecisionConfig, quantize_bits: 
         problem = diff_tensors(loaded_shapes, expected)
         if problem:
             raise ValueError(f"loaded MLX weights failed integrity check: {problem}")
-        info = {"mode": "quantized-on-the-fly" if bits is not None else "bf16",
+        info = {"mode": MODE_QUANTIZED_ON_THE_FLY if bits is not None else MODE_BF16,
                 "bits": bits, "group_size": gs if bits is not None else None, "model_type": text_cfg.model_type}
 
     text_model = _build_text_model(text_cfg, weights, bits, gs)

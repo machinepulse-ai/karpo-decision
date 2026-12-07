@@ -23,11 +23,33 @@ import numpy as np
 from ...config import Attention
 
 SLIDING, GLOBAL = "sliding_attention", "full_attention"
-SUPPORTED_MODEL_TYPES = ("gemma4", "gemma4_unified")
+MODEL_TYPE_GEMMA4 = "gemma4"
+MODEL_TYPE_GEMMA4_UNIFIED = "gemma4_unified"
+SUPPORTED_MODEL_TYPES = (MODEL_TYPE_GEMMA4, MODEL_TYPE_GEMMA4_UNIFIED)
 SUPPORTED_BITS = (4, 8)
 SUPPORTED_GROUP_SIZES = (32, 64, 128)
 DEFAULT_GROUP_SIZE = 64
 ACTIVATION = "gelu_pytorch_tanh"
+BIDIRECTIONAL_ALL = "all"
+DEFAULT_RMS_NORM_EPS = 1e-6
+DEFAULT_LAYER_NORM_EPS = 1e-5
+DEFAULT_ROPE_TYPE = "default"
+PROPORTIONAL_ROPE_TYPE = "proportional"
+SUPPORTED_ROPE_TYPES = (DEFAULT_ROPE_TYPE, PROPORTIONAL_ROPE_TYPE)
+DEFAULT_ROPE_FACTOR = 1.0
+FULL_ROTARY_FACTOR = 1.0
+REQUIRED_TEXT_FIELDS = (
+    "vocab_size",
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "sliding_window",
+    "layer_types",
+    "rope_parameters",
+)
 #: Token rows per MLP chunk; keeps 32k-token MLP activations under ~2 GB on 31B without overhead on short inputs.
 MLP_CHUNK = 2048
 PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
@@ -82,15 +104,13 @@ def parse_text_config(config_dict: dict[str, Any], attention: Attention) -> Text
         raise ValueError("per-layer embeddings, shared key-value layers and expert blocks are not supported")
     if text.get("attention_bias"):
         raise ValueError("attention_bias is not supported")
-    if text.get("use_bidirectional_attention") == "all":
-        raise ValueError("use_bidirectional_attention='all' is not supported")
+    if text.get("use_bidirectional_attention") == BIDIRECTIONAL_ALL:
+        raise ValueError(f"use_bidirectional_attention={BIDIRECTIONAL_ALL!r} is not supported")
     activation = text.get("hidden_activation", ACTIVATION)
     if activation != ACTIVATION:
         raise ValueError(f"only {ACTIVATION} MLP activation is supported, not {activation!r}")
 
-    missing = [k for k in ("vocab_size", "hidden_size", "intermediate_size", "num_hidden_layers",
-                           "num_attention_heads", "num_key_value_heads", "head_dim", "sliding_window",
-                           "layer_types", "rope_parameters") if text.get(k) is None]
+    missing = [k for k in REQUIRED_TEXT_FIELDS if text.get(k) is None]
     if missing:
         raise ValueError(f"text_config is missing required fields: {', '.join(missing)}")
 
@@ -129,10 +149,11 @@ def parse_text_config(config_dict: dict[str, Any], attention: Attention) -> Text
     for kind, params in text["rope_parameters"].items():
         if not isinstance(params, dict):
             continue
-        rope_type = params.get("rope_type", "default")
-        if rope_type not in ("default", "proportional") or params.get("factor", 1.0) != 1.0:
+        rope_type = params.get("rope_type", DEFAULT_ROPE_TYPE)
+        if rope_type not in SUPPORTED_ROPE_TYPES or params.get("factor", DEFAULT_ROPE_FACTOR) != DEFAULT_ROPE_FACTOR:
             raise ValueError(f"the {kind} layers' rotary type {rope_type!r} is not supported")
-        fraction = float(params.get("partial_rotary_factor", 1.0)) if rope_type == "proportional" else 1.0
+        fraction = (float(params.get("partial_rotary_factor", FULL_ROTARY_FACTOR))
+                    if rope_type == PROPORTIONAL_ROPE_TYPE else FULL_ROTARY_FACTOR)
         rope[kind] = (float(params["rope_theta"]), fraction)
     missing_rope = set(layer_types) - rope.keys()
     if missing_rope:
@@ -147,7 +168,7 @@ def parse_text_config(config_dict: dict[str, Any], attention: Attention) -> Text
         num_hidden_layers=num_layers,
         num_attention_heads=int(text["num_attention_heads"]),
         sliding_window=int(text["sliding_window"]),
-        rms_norm_eps=float(text.get("rms_norm_eps", 1e-6)),
+        rms_norm_eps=float(text.get("rms_norm_eps", DEFAULT_RMS_NORM_EPS)),
         final_logit_softcapping=None if cap is None else float(cap),
         layers=tuple(specs),
         rope=rope,
@@ -160,7 +181,7 @@ def rms_norm(x: mx.array, weight: mx.array | None, eps: float) -> mx.array:
     return mx.fast.rms_norm(x.astype(mx.float32), w, eps).astype(x.dtype)
 
 
-def layer_norm(x: mx.array, weight: mx.array, bias: mx.array, eps: float = 1e-5) -> mx.array:
+def layer_norm(x: mx.array, weight: mx.array, bias: mx.array, eps: float = DEFAULT_LAYER_NORM_EPS) -> mx.array:
     """LayerNorm in float32, cast back to ``x.dtype`` (matches PyTorch ``nn.LayerNorm``)."""
     return mx.fast.layer_norm(x.astype(mx.float32), weight.astype(mx.float32), bias.astype(mx.float32), eps).astype(
         x.dtype

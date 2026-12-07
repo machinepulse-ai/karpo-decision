@@ -29,8 +29,15 @@ from ...families import gemma
 from .model import DEFAULT_GROUP_SIZE, SUPPORTED_BITS, SUPPORTED_GROUP_SIZES, parse_text_config
 from .vision import parse_vision_config
 from .weights import (
+    BIASES_SUFFIX,
+    HF_CONFIG_FILE,
     MLX_CONFIG_FILE,
     MLX_FORMAT_VERSION,
+    PARTIAL_SUFFIX,
+    SCALES_SUFFIX,
+    TOKENIZER_CONFIG_FILE,
+    TOKENIZER_FILE,
+    WEIGHT_SUFFIX,
     diff_tensors,
     expected_tensors,
     hf_weight_files,
@@ -41,10 +48,14 @@ from .weights import (
     load_readout,
 )
 
-REQUIRED_FILES = (CONFIG_FILE, READOUT_FILE, "tokenizer.json", "tokenizer_config.json")
+DEFAULT_CONVERT_BITS = 8
+SHARD_NAME_TEMPLATE = "weights-{idx:05d}.safetensors"
+NOTICE_FILE = "NOTICE"
+REQUIRED_FILES = (CONFIG_FILE, READOUT_FILE, TOKENIZER_FILE, TOKENIZER_CONFIG_FILE)
+COPY_REQUIRED_FILES = (READOUT_FILE, TOKENIZER_FILE, TOKENIZER_CONFIG_FILE)
 OPTIONAL_TOKENIZER_FILES = ("chat_template.jinja", "special_tokens_map.json", "tokenizer.model",
                             "added_tokens.json", "processor_config.json")
-LICENSE_FILES = ("LICENSE", "NOTICE", "licenses")
+LICENSE_FILES = ("LICENSE", NOTICE_FILE, "licenses")
 
 MODIFICATION_NOTICE = """\
 ---
@@ -58,10 +69,11 @@ unquantized/unchanged.
 """
 
 
-def convert(source: str | Path, target: str | Path, bits: int = 8, group_size: int = DEFAULT_GROUP_SIZE) -> Path:
+def convert(source: str | Path, target: str | Path, bits: int = DEFAULT_CONVERT_BITS,
+            group_size: int = DEFAULT_GROUP_SIZE) -> Path:
     """Convert a Karpo Decision Gemma 4 checkpoint in ``source`` to a pre-quantized MLX directory at ``target``."""
     source, target = Path(source), Path(target)
-    partial = target.with_name(target.name + ".partial")
+    partial = target.with_name(target.name + PARTIAL_SUFFIX)
 
     if bits not in SUPPORTED_BITS:
         raise ValueError(f"bits must be one of {SUPPORTED_BITS}, got {bits!r}")
@@ -83,9 +95,9 @@ def convert(source: str | Path, target: str | Path, bits: int = 8, group_size: i
         raise ValueError(f"template {decision_config.template!r} is not a Gemma block layout "
                          f"({', '.join(gemma.TEMPLATES)})")
     weights_dir = Path(decision_config.backbone) if decision_config.backbone else source
-    config_path = weights_dir / "config.json"
+    config_path = weights_dir / HF_CONFIG_FILE
     if not config_path.is_file():
-        raise FileNotFoundError(f"{weights_dir} has no config.json")
+        raise FileNotFoundError(f"{weights_dir} has no {HF_CONFIG_FILE}")
     config_dict = json.loads(config_path.read_text())
     text_cfg = parse_text_config(config_dict, decision_config.attention)
     vision_cfg = parse_vision_config(config_dict)
@@ -115,16 +127,16 @@ def convert(source: str | Path, target: str | Path, bits: int = 8, group_size: i
                 packed, scales, biases = mx.quantize(tensor, group_size=group_size, bits=bits)
                 mx.eval(packed, scales, biases)
                 del tensor
-                stem = name.removesuffix("weight")
+                stem = name.removesuffix(WEIGHT_SUFFIX)
                 out_tensors[name] = packed
-                out_tensors[stem + "scales"] = scales
-                out_tensors[stem + "biases"] = biases
+                out_tensors[stem + SCALES_SUFFIX] = scales
+                out_tensors[stem + BIASES_SUFFIX] = biases
             else:
                 mx.eval(tensor)
                 out_tensors[name] = tensor
         del shard
         if out_tensors:
-            shard_name = f"weights-{idx:05d}.safetensors"
+            shard_name = SHARD_NAME_TEMPLATE.format(idx=idx)
             mx.save_safetensors(str(partial / shard_name), out_tensors)
             shard_names.append(shard_name)
             for name, arr in out_tensors.items():
@@ -138,8 +150,8 @@ def convert(source: str | Path, target: str | Path, bits: int = 8, group_size: i
                          "Remove it before running again.")
 
     # Copy metadata, config (from weights_dir if backbone was external), readout, and tokenizer files.
-    shutil.copy2(config_path, partial / "config.json")
-    for name in (READOUT_FILE, "tokenizer.json", "tokenizer_config.json"):
+    shutil.copy2(config_path, partial / HF_CONFIG_FILE)
+    for name in COPY_REQUIRED_FILES:
         shutil.copy2(source / name, partial / name)
     for name in OPTIONAL_TOKENIZER_FILES:
         src_file = source / name
@@ -156,7 +168,7 @@ def convert(source: str | Path, target: str | Path, bits: int = 8, group_size: i
             shutil.copytree(src_item, partial / name)
         elif src_item.is_file():
             shutil.copy2(src_item, partial / name)
-    notice_path = partial / "NOTICE"
+    notice_path = partial / NOTICE_FILE
     if notice_path.is_file():
         upstream = notice_path.read_text(encoding="utf-8").rstrip("\n")
         notice_path.write_text(
@@ -184,7 +196,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source", type=Path, help="original Karpo Decision Gemma 4 checkpoint directory")
     parser.add_argument("target", type=Path, help="output directory for the pre-quantized MLX checkpoint")
-    parser.add_argument("--bits", type=int, choices=SUPPORTED_BITS, default=8, help="quantization bit width (4 or 8)")
+    parser.add_argument("--bits", type=int, choices=SUPPORTED_BITS, default=DEFAULT_CONVERT_BITS,
+                        help="quantization bit width (4 or 8)")
     parser.add_argument("--group-size", type=int, choices=SUPPORTED_GROUP_SIZES, default=DEFAULT_GROUP_SIZE,
                         help="affine quantization group size (default: 64)")
     args = parser.parse_args(argv)

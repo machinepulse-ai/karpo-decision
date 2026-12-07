@@ -12,7 +12,9 @@ fields by question key. A choice field compares the chosen option; a noul field 
 - field flip rate: fields that changed / fields answered by both runs;
 - status pairs: both answered, one side failed (unsupported, error or missing), both failed;
 - flips: a seeded sample, with the gold answer from the suite's rows when ``--suite-dir`` is given, and the flips
-  that turned a correct reference answer wrong or a wrong one right.
+  that turned a correct reference answer wrong or a wrong one right;
+- with ``--bootstrap N``: percentile 95% intervals of the agreement and the flip rate, resampling case groups
+  (``group_id``) within each benchmark, ``N`` times with a fixed seed.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ from typing import Any
 AREAS = ("knowledge", "language", "retrieval", "tools", "arts")
 SEED = 20261207
 DEFAULT_SAMPLES = 20
+#: The percentile interval of ``--bootstrap``.
+CI_LOW, CI_HIGH = 0.025, 0.975
 RESULTS, RESULTS_GZ, SCORES = "results.jsonl", "results.jsonl.gz", "scores.json"
 #: The status of an answered request, and the noul probability at which a field reads as true.
 OK, NOUL_THRESHOLD = "ok", 0.5
@@ -87,6 +91,8 @@ def compare(reference: dict, candidate: dict, golds: dict, samples: int) -> dict
     answered = agreeing = fields = flipped = 0
     flips = []
     turned = collections.Counter()
+    #: Per (benchmark, case group): requests answered by both, agreeing requests, fields, flipped fields.
+    cases: dict[tuple, list[int]] = collections.defaultdict(lambda: [0, 0, 0, 0])
     for key in sorted(reference.keys() | candidate.keys()):
         a, b = reference.get(key), candidate.get(key)
         ok_a, ok_b = bool(a and a["status"] == OK), bool(b and b["status"] == OK)
@@ -105,6 +111,8 @@ def compare(reference: dict, candidate: dict, golds: dict, samples: int) -> dict
         row = a
         bench = by_benchmark[f"{row.get('catalog_id')}:{row.get('dataset')}"]
         bench["requests"] += 1
+        case = cases[(row.get("catalog_id"), row.get("group_id"))]
+        case[0] += 1
         same = True
         answers_b = b["response"]["answers"]
         for question, answer in a["response"]["answers"].items():
@@ -112,12 +120,14 @@ def compare(reference: dict, candidate: dict, golds: dict, samples: int) -> dict
                 continue
             fields += 1
             bench["fields"] += 1
+            case[2] += 1
             x, y = top(answer), top(answers_b[question])
             if x == y:
                 continue
             same = False
             flipped += 1
             bench["flips"] += 1
+            case[3] += 1
             gold = golds.get(key[0], {}).get(question)
             right_a, right_b = gold_matches(gold, x), gold_matches(gold, y)
             if right_a is not None and right_a != right_b:
@@ -128,6 +138,7 @@ def compare(reference: dict, candidate: dict, golds: dict, samples: int) -> dict
                           "candidate_p": probability(answers_b[question]), "gold": gold})
         agreeing += same
         bench["agreeing"] += same
+        case[1] += same
     rng = random.Random(SEED)
     sample = sorted(rng.sample(flips, min(samples, len(flips))), key=lambda f: (f["benchmark"] or "", f["run_id"]))
     worst = sorted(((name, c["flips"] / c["fields"], c["flips"], c["fields"]) for name, c in by_benchmark.items()
@@ -144,7 +155,33 @@ def compare(reference: dict, candidate: dict, golds: dict, samples: int) -> dict
         "benchmarks_by_flip_rate": [{"benchmark": n, "flip_rate": round(r, 4), "flips": f, "fields": t}
                                     for n, r, f, t in worst[:10]],
         "flip_sample": sample,
+        "_cases": cases,
     }
+
+
+def bootstrap(cases: dict[tuple, list[int]], replicates: int) -> dict[str, list[float]]:
+    """Percentile 95% intervals of request agreement and field flip rate, case groups resampled within benchmarks."""
+    groups: dict[Any, list[list[int]]] = collections.defaultdict(list)
+    for (benchmark, _), counts in sorted(cases.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        groups[benchmark].append(counts)
+    rng = random.Random(SEED)
+    agreement, flip_rate = [], []
+    for _ in range(replicates):
+        totals = [0, 0, 0, 0]
+        for drawn in groups.values():
+            for _ in range(len(drawn)):
+                counts = drawn[rng.randrange(len(drawn))]
+                for i in range(4):
+                    totals[i] += counts[i]
+        agreement.append(totals[1] / totals[0] if totals[0] else 0.0)
+        flip_rate.append(totals[3] / totals[2] if totals[2] else 0.0)
+
+    def interval(values: list[float]) -> list[float]:
+        ordered = sorted(values)
+        last = len(ordered) - 1
+        return [round(ordered[int(CI_LOW * last)], 5), round(ordered[int(CI_HIGH * last)], 5)]
+
+    return {"request_top_choice_agreement_ci95": interval(agreement), "field_flip_rate_ci95": interval(flip_rate)}
 
 
 def golds_of(suite: Path | None) -> dict[str, dict]:
@@ -184,6 +221,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--candidate", type=named, action="append", required=True, help="name=run_directory")
     parser.add_argument("--suite-dir", type=Path, help="the suite's rows, for the gold answers of flips")
     parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES, help="flips to list per candidate")
+    parser.add_argument("--bootstrap", type=int, default=0, help="replicates for agreement and flip-rate intervals")
     parser.add_argument("--json", type=Path, help="write everything here")
     args = parser.parse_args(argv)
     golds = golds_of(args.suite_dir)
@@ -192,7 +230,11 @@ def main(argv: list[str] | None = None) -> None:
     report = {"reference": ref_name, "scores": {ref_name: scores(ref_dir)}, "paired": {}}
     for name, run in args.candidate:
         report["scores"][name] = scores(run)
-        report["paired"][name] = compare(reference, results(run), golds, args.samples)
+        paired = compare(reference, results(run), golds, args.samples)
+        cases = paired.pop("_cases")
+        if args.bootstrap:
+            paired.update(bootstrap(cases, args.bootstrap))
+        report["paired"][name] = paired
     print(table(report["scores"]))
     print()
     print(f"| vs {ref_name} | request top-choice agreement | field flip rate | both answered | other status |")

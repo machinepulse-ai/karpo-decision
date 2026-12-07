@@ -8,6 +8,8 @@ draw for every run; every run is rescored on the drawn rows with the kit's score
 ``decision_index score`` computes them) and each pair's difference is kept. Reports, per pair, the difference on the
 full suite, the replicates' standard deviation (the bootstrap standard error) and their 2.5th and 97.5th percentiles.
 A drawn group's rows get the suffix ``#k`` on their run and group ids, so a group drawn twice counts twice.
+``--restrict`` scores only the rows the first run answered or attempted (a slice of the suite) instead of the whole
+suite.
 """
 
 from __future__ import annotations
@@ -88,12 +90,15 @@ def replicate(seed: int) -> dict[str, dict[str, float]]:
     return out
 
 
-def setup(suite_dir: str, edition: str | None, paths: dict[str, str]) -> None:
+def setup(suite_dir: str, edition: str | None, paths: dict[str, str], restrict: bool = False) -> None:
     suite = Suite(suite_dir, edition)
+    runs = {name: {rid: {k: r[k] for k in KEPT if k in r} for rid, r in load_results(path).items()}
+            for name, path in paths.items()}
     rows = list(suite.rows(apply_exclusions=True))
-    STATE.update(suite=suite, rows=rows, clusters=clusters(rows),
-                 runs={name: {rid: {k: r[k] for k in KEPT if k in r} for rid, r in load_results(path).items()}
-                       for name, path in paths.items()})
+    if restrict:
+        first = next(iter(runs.values()))
+        rows = [row for row in rows if row["_evaluation"]["run_id"] in first]
+    STATE.update(suite=suite, rows=rows, clusters=clusters(rows), runs=runs)
 
 
 def named(text: str) -> tuple[str, str]:
@@ -113,6 +118,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--workers", type=int, default=max(1, multiprocessing.cpu_count() - 2))
+    parser.add_argument("--restrict", action="store_true", help="score only the rows the first run has")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
     paths = dict(args.run)
@@ -120,13 +126,14 @@ def main(argv: list[str] | None = None) -> None:
     for a, b in pairs:
         if a not in paths or b not in paths:
             raise SystemExit(f"pair {a}-{b}: both must be --run names")
-    setup(args.suite_dir, args.edition, paths)
+    setup(args.suite_dir, args.edition, paths, args.restrict)
     full = {name: score(STATE["suite"], STATE["rows"], results) for name, results in STATE["runs"].items()}
     started = time.time()
     seeds = [random.Random(args.seed + i).getrandbits(63) for i in range(args.replicates)]
     with multiprocessing.get_context("fork").Pool(args.workers) as pool:
         replicates = pool.map(replicate, seeds, chunksize=4)
-    report: dict[str, Any] = {"seed": args.seed, "replicates": args.replicates, "full": full, "pairs": {},
+    report: dict[str, Any] = {"seed": args.seed, "replicates": args.replicates, "rows": len(STATE["rows"]),
+                              "restricted": args.restrict, "full": full, "pairs": {},
                               "seconds": round(time.time() - started)}
     for a, b in pairs:
         stats = {}

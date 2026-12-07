@@ -189,7 +189,26 @@ torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkp
   the way the server reads them. On Blackwell (compute capability 10.x or 12.x) the projections run as FP4 GEMMs
   (PyTorch's `scaled_mm`, cuBLASLt); elsewhere (other GPUs, CPU, Apple Silicon's MPS) they are emulated with the same
   4-bit values: the weights stay packed and are expanded one projection at a call, so they take about the same
-  memory, at a fraction of the speed, with answers within accumulation noise of Blackwell's.
+  memory. The emulated products are summed in another order, and quantizing every activation to 4 bits turns some of
+  those last-bit differences into different codes: on 300 Decision Index requests on one Blackwell GPU, 98.2% of the
+  fields kept the FP4 GEMM's top answer (96.3% of the requests every field), and the emulation took about 17 times as
+  long.
+
+Measured on one RTX PRO 6000 Blackwell (96 GB) against the bf16 checkpoint, over 1,850 Decision Index 0.3 requests (an
+equal sample of every benchmark): FP8 kept every field's top answer in 98.2% of the requests (0.22% of the fields
+changed), NVFP4 in 94.7% (0.71%). Packed passes over those requests ran at 6,486 tokens/s in FP8 and 8,711 in NVFP4.
+The server, over 800 of them on its plain path (latency with one client, throughput with eight):
+
+| Checkpoint | On disk | Latency (median / mean) | Throughput |
+|---|---|---|---|
+| bf16 | 62.6 GB | 121 / 609 ms | 4,807 tokens/s |
+| FP8 | 33.3 GB | 92 / 417 ms | 6,994 tokens/s |
+| NVFP4 | 20.5 GB | 85 / 326 ms | 9,007 tokens/s |
+
+An NVFP4 31B fits a 24 GB card for shorter requests: its weights take 19.4 GiB, and with the GPU memory capped at
+23 GiB (24 GiB) passes of up to 13,602 (18,428) tokens ran. The server packs up to 32,768 tokens per pass, so on such a
+card both the longest sequence and the tokens per pass have to stay under that (`--max-length`, and `Decider`'s
+`token_budget`).
 
 `--fp8` is refused for a pre-quantized checkpoint, and so is `backend="mlx"`; `--graphs` and `--triton-attention` run
 on top of either scheme. `GET /healthz` gives the path (`fp8`, `nvfp4`, with `-graphs` when captured), the stored

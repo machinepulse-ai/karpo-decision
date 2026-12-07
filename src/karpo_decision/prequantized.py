@@ -225,6 +225,10 @@ def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, dev
     if pending:
         raise ValueError(f"incomplete quantized projections: {sorted(pending)[:3]}")
     missing = sorted(name for name, p in backbone.named_parameters() if p.is_meta)
+    missing += sorted(f"{owner}.{name}" for owner, module in backbone.named_modules() if owner not in projections
+                      for name, buffer in module._buffers.items()
+                      if buffer is not None and name not in module._non_persistent_buffers_set
+                      and f"{owner}.{name}" not in loaded)
     if missing:
         raise ValueError(f"the checkpoint lacks {len(missing)} tensors, e.g. {missing[:3]}")
     unquantized = sorted(name for name in projections if isinstance(backbone.get_submodule(name), torch.nn.Linear))

@@ -289,6 +289,21 @@ def test_nvfp4_copy_loads_without_bf16_projections(source, nvfp4_copy):
     assert decider.decide(requests[0])["answers"].keys() == requests[0]["questions"].keys()
 
 
+def test_a_copy_missing_a_tensor_is_refused(nvfp4_copy, tmp_path):
+    import shutil
+
+    copy = tmp_path / "missing"
+    shutil.copytree(nvfp4_copy, copy)
+    index = json.loads((copy / prequantized.WEIGHTS_INDEX).read_text())
+    name = "language_model.layers.1.layer_scalar"  # a persistent buffer: no parameter check would see it
+    shard = copy / index["weight_map"][name]
+    with safe_open(str(shard), "pt") as f:
+        kept = {k: f.get_tensor(k) for k in f.keys() if k != name}  # noqa: SIM118
+    save_file(kept, str(shard))
+    with pytest.raises(ValueError, match="lacks 1 tensors.*layer_scalar"):
+        checkpoints.load(copy, "cpu")
+
+
 def test_fp8_copy_holds_the_weights_fp8_makes_at_load(source, tmp_path):
     target = quantize.quantize(source, tmp_path / "tiny-fp8", prequantized.FP8, device="cpu")["target"]
     assert prequantized.scheme(target) == prequantized.FP8

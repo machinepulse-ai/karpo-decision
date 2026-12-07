@@ -127,7 +127,8 @@ tokens. Other passes run without the graphs.
 `--max-length` sets the longest sequence in tokens (default 32,768; with `--triton-attention` the limit depends on the
 checkpoint, 131,072 tokens for the 31B); a question that does not fit gets HTTP 422. A longer request is split into
 sequences of its questions, each with the whole state and images. `KARPO_MAX_REQUEST_TOKENS` limits the tokens of a
-request over all its sequences (unset: 120,000; `0`: no limit); a request past it gets HTTP 422 before it waits for a
+request over all its sequences (unset: 120,000; `0`: no limit), and `KARPO_MAX_REQUEST_IMAGES` the images they read,
+each sequence's copies counted (unset: 64; `0`: no limit); a request past either gets HTTP 422 before it waits for a
 GPU. A request whose client has closed or reset the connection by the time the request gets a GPU does not run.
 
 With Docker:

@@ -25,7 +25,7 @@ class Decider:
     def plan(self, request):
         validate(request)
         self.seen, self.resolved = request, resolve(request)
-        return [types.SimpleNamespace(length=600)]
+        return [types.SimpleNamespace(length=600, images=None)]
 
 
 class Ranks:

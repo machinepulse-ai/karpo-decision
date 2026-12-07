@@ -127,7 +127,8 @@ tokens. Other passes run without the graphs.
 `--max-length` sets the longest sequence in tokens (default 32,768; with `--triton-attention` the limit depends on the
 checkpoint, 131,072 tokens for the 31B); a question that does not fit gets HTTP 422. A longer request is split into
 sequences of its questions, each with the whole state and images. `KARPO_MAX_REQUEST_TOKENS` limits the tokens of a
-request over all its sequences (unset: 120,000; `0`: no limit); a request past it gets HTTP 422 before it waits for a
+request over all its sequences (unset: 120,000; `0`: no limit), and `KARPO_MAX_REQUEST_IMAGES` the images they read,
+each sequence's copies counted (unset: 64; `0`: no limit); a request past either gets HTTP 422 before it waits for a
 GPU. A request whose client has closed or reset the connection by the time the request gets a GPU does not run.
 
 With Docker:
@@ -136,6 +137,15 @@ With Docker:
 docker build -t karpo-decision .
 docker run --gpus all -v <checkpoint dir>:/checkpoint -p 18440:18440 karpo-decision \
     torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkpoint /checkpoint --host 0.0.0.0
+```
+
+`deploy/31b/` builds a serving image for the 31B: the checkpoint downloaded from Hugging Face at start, FP8 and the
+Triton attention kernel, and nginx on port 8000 in front of the server, buffering each request body. nginx gives up on
+a request `PROXY_READ_TIMEOUT` seconds after handing it to the server (65 by default, just above a 60 s client
+timeout), and the server then drops it if it is still waiting for the GPU:
+
+```bash
+docker build --platform linux/amd64 -f deploy/31b/Dockerfile -t karpo-decision-31b .
 ```
 
 ### Opt-in paths by checkpoint

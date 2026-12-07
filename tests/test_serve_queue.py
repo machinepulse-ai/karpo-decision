@@ -1,7 +1,7 @@
-"""Requests in line for the GPU, over real HTTP on CPU: one past the limit on its tokens is refused without waiting,
-one whose client left while it waited does not run, and the wait shows as ``queue``. The runner is the server's own;
-the decider is a fake whose pass holds the GPU until the test lets it go. The check of the client runs on real
-sockets, and on the channel to another rank without a process group."""
+"""Requests in line for the GPU, over real HTTP on CPU: one past the limit on its tokens or its images is refused
+without waiting, one whose client left while it waited does not run, and the wait shows as ``queue``. The runner is
+the server's own; the decider is a fake whose pass holds the GPU until the test lets it go. The check of the client
+runs on real sockets, and on the channel to another rank without a process group."""
 
 import http.client
 import json
@@ -22,6 +22,9 @@ QUEUED_SECONDS = 0.2
 #: The server's limit on a request's tokens, and the tokens of a question's sequence by its key (any other: 7).
 LIMIT = 100
 TOKENS = {"huge": LIMIT + 1}
+#: The server's limit on a request's images, and the images a question's sequence reads by its key (any other: none).
+IMAGE_LIMIT = 3
+IMAGES = {"pictures": IMAGE_LIMIT + 1, "picture": 1}
 QUESTION = {"type": "noul", "instructions": "Is the page blank?"}
 
 
@@ -33,7 +36,9 @@ class Decider:
         self.prepared, self.ran = [], []
 
     def plan(self, request):
-        return [types.SimpleNamespace(key=key, length=TOKENS.get(key, 7)) for key in request["questions"]]
+        return [types.SimpleNamespace(key=key, length=TOKENS.get(key, 7),
+                                      images=(None,) * IMAGES[key] if key in IMAGES else None)
+                for key in request["questions"]]
 
     def prepare(self, plan):
         self.prepared += [part.key for part in plan]
@@ -71,7 +76,7 @@ def gpu(monkeypatch):
     decider, logs = Decider(), Logs()
     monkeypatch.setattr(server, "log", logs)
     httpd = server.Server(("127.0.0.1", 0), server.Ranks(server.Runner(decider, "cpu"), []), "test", {},
-                          max_request_tokens=LIMIT)
+                          max_request_tokens=LIMIT, max_request_images=IMAGE_LIMIT)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd, decider, logs
     decider.gate.set()
@@ -119,6 +124,22 @@ def test_a_request_past_the_limit_is_refused_while_the_gpu_is_busy(gpu):
     assert decider.prepared == ["first"] and decider.ran == ["first"]
 
 
+def test_a_request_past_the_limit_on_its_images_is_refused_while_the_gpu_is_busy(gpu):
+    httpd, decider, logs = gpu
+    first = send(httpd, "picture")
+    assert decider.running.wait(WAIT_SECONDS)  # the first request holds the GPU
+    status, _, body = answer(send(httpd, "pictures"))
+    message = "the request needs 4 images; the limit is 3"
+    assert status == 422 and body["error"]["message"] == message
+    assert not decider.gate.is_set()  # refused while the GPU was still busy
+    assert logs.wait(1) == [{"event": "request", "status": 422, "error": message, "tokens": 7, "sequences": 1,
+                             "images": 4}]
+    decider.gate.set()
+    assert answer(first)[0] == 200
+    assert logs.wait(2)[1]["images"] == 1  # what the request that ran read
+    assert decider.prepared == ["picture"] and decider.ran == ["picture"]
+
+
 def test_requests_whose_clients_left_while_they_waited_do_not_run(gpu):
     httpd, decider, logs = gpu
     first = send(httpd, "first")
@@ -132,8 +153,8 @@ def test_requests_whose_clients_left_while_they_waited_do_not_run(gpu):
     decider.gate.set()
     assert answer(first)[0] == 200
     gone = [line for line in logs.wait(3) if line["status"] == server.CLIENT_GONE]
-    assert len(gone) == 2 and all(line.keys() == {"event", "status", "error", "tokens", "sequences", "queue_ms",
-                                                  "total_ms"} and line["tokens"] == 7 for line in gone)
+    assert len(gone) == 2 and all(line.keys() == {"event", "status", "error", "tokens", "sequences", "images",
+                                                  "queue_ms", "total_ms"} and line["tokens"] == 7 for line in gone)
     assert decider.ran == ["first"] and decider.prepared == ["first", "second"]
     assert answer(send(httpd, "fourth"))[0] == 200  # they gave their slots and the GPU back
     assert decider.ran == ["first", "fourth"] and httpd.ranks.busy == [0]

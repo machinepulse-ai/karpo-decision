@@ -30,7 +30,8 @@ from karpo_decision.templates import BlockTemplate, JointTemplate, PreviewTempla
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
 HASH_KEYS = frozenset({"req_h", "shared_h", "state_h", "pfx_h", "img_h"})
 PRE_PR_REQUEST_LOG_KEYS = [
-    "event", "status", "questions", "tokens", "sequences", "encode_ms", "share_ms", "model_ms", "queue_ms", "total_ms",
+    "event", "status", "questions", "tokens", "sequences", "images", "encode_ms", "share_ms", "model_ms", "queue_ms",
+    "total_ms",
 ]
 
 QUESTION_A = {
@@ -543,6 +544,44 @@ def test_blocks_inline_assets_and_overflow_do_not_duplicate_shared_images(gemma_
     assert h_whole["req_h"] != h_split["req_h"]
 
 
+def test_blocks_count_shared_images_once_per_sequence_and_branch_images_once(gemma_encoder: Encoder) -> None:
+    """The images ``server.image_copies`` counts are those the sequences read, one vision pass each: a split
+    request's shared images again in every sequence, a question's own images in its sequence only."""
+    q1 = {**QUESTION_A, "instructions": "<q1> Which action?"}
+    q2 = {**QUESTION_B, "instructions": "<q2> Is dialog open?"}
+    req = {
+        "state": {"shot": "<shared>", "page": "checkout"},
+        "questions": {"q1": q1, "q2": q2},
+        "assets": {"<shared>": asset_b64(make_png((1, 2, 3))), "<q1>": asset_b64(make_png((4, 5, 6))),
+                   "<q2>": asset_b64(make_png((7, 8, 9)))},
+        "images": [data_url(make_png((10, 11, 12)))],
+    }
+    whole = gemma_encoder.plan(req, None)
+    shared_len = int((whole[0].segment_ids == 0).sum())
+    branch_max = max(int((whole[0].segment_ids == k).sum()) for k in (1, 2))
+    split = gemma_encoder.plan(req, shared_len + branch_max)
+    assert len(whole) == 1 and len(split) == 2
+    assert server.image_copies(whole, req) == 4  # the legacy image, <shared>, <q1> and <q2>
+    assert server.image_copies(split, req) == 6  # the legacy image and <shared> in both, <q1> and <q2> once each
+    text = {"state": {"page": "checkout"}, "questions": {"q1": QUESTION_A, "q2": QUESTION_B}}
+    assert server.image_copies(gemma_encoder.plan(text, None), text) == 0
+
+
+def test_joint_layouts_count_every_image_in_every_sequence(
+    qwen_preview_encoder: Encoder, fast_tokenizer: PreTrainedTokenizerFast
+) -> None:
+    shot = {"type": "image_url", "image_url": {"url": data_url(make_png((33, 66, 99)))}}
+    req = {
+        "state": {"page": state_with_tokens(fast_tokenizer, 600), "viewport_screenshot": shot},
+        "questions": {"q1": QUESTION_A, "q2": QUESTION_B},
+        "images": [data_url(make_png((1, 1, 1)))],
+    }
+    whole = qwen_preview_encoder.plan(req, None)
+    split = qwen_preview_encoder.plan(req, whole[0].length - 1)
+    assert len(whole) == 1 and len(split) == 2
+    assert server.image_copies(whole, req) == 2 and server.image_copies(split, req) == 4
+
+
 def test_joint_preview_with_images_populates_img_h_and_preserves_state_h(
     qwen_preview_encoder: Encoder, fast_tokenizer: PreTrainedTokenizerFast
 ) -> None:
@@ -750,6 +789,7 @@ def test_http_server_opt_in_disabled_emits_pre_pr_log_schema_byte_for_byte(
         assert list(entry.keys()) == PRE_PR_REQUEST_LOG_KEYS
         expected_line = json.dumps({key: entry[key] for key in PRE_PR_REQUEST_LOG_KEYS})
         assert lines[0] == expected_line
+        assert entry["images"] == 1  # the screenshot, in the one sequence
     finally:
         httpd.shutdown()
         httpd.server_close()

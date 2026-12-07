@@ -12,7 +12,9 @@ encoding 415). Rank 0 encodes each request, so one outside the contract or with 
 422, and a body, image or asset it cannot read gets 400, without reaching the other ranks; an image is read there from
 its header only, and one whose pixels then do not decode gets 400 from the rank that runs it. A request split into
 sequences repeats its state and images in each: one needing more than ``KARPO_MAX_REQUEST_TOKENS`` tokens over all of
-them (default ``DEFAULT_MAX_REQUEST_TOKENS``; 0: no limit) gets 422 too, before it waits for a GPU. Every rank loads the
+them (default ``DEFAULT_MAX_REQUEST_TOKENS``; 0: no limit) gets 422 too, before it waits for a GPU, and so does one
+whose sequences read more than ``KARPO_MAX_REQUEST_IMAGES`` images in all, each sequence's copies counted (default
+``DEFAULT_MAX_REQUEST_IMAGES``; 0: no limit). Every rank loads the
 checkpoint on its own GPU and runs one request at a time: with ``--nproc_per_node N``, rank 0 runs each request on the
 rank with the fewest in flight, itself included, handing the encoded sequences to that rank over a CPU (gloo) group of
 the two and getting the answers back the same way; it listens once every rank has loaded. A request's first pack gets
@@ -93,6 +95,11 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 #: ``MAX_REQUEST_TOKENS_ENV`` (0: no limit).
 MAX_REQUEST_TOKENS_ENV = "KARPO_MAX_REQUEST_TOKENS"
 DEFAULT_MAX_REQUEST_TOKENS = 120_000
+#: The most images a request may read, over all its sequences: each sequence reads its own copy of every image it
+#: holds (a split request's state images in each), one vision pass per copy, so images cost GPU time the token limit
+#: does not see. Read from ``MAX_REQUEST_IMAGES_ENV`` (0: no limit).
+MAX_REQUEST_IMAGES_ENV = "KARPO_MAX_REQUEST_IMAGES"
+DEFAULT_MAX_REQUEST_IMAGES = 64
 #: The status a request is logged with when its client left before it ran (nginx's for a client that closed first).
 CLIENT_GONE = 499
 #: The screenshot warm-up: a blank page as a JPEG data URL in the state, with one question.
@@ -118,15 +125,34 @@ def log(**fields: Any) -> None:
     print(json.dumps(fields), flush=True)
 
 
+def request_limit(name: str, default: int, unit: str, environ: Mapping[str, str]) -> int:
+    """A limit on a request: ``environ[name]`` as a whole number of ``unit`` (0: no limit), or ``default`` when it is
+    unset or blank."""
+    text = environ.get(name, "").strip()
+    if not text:
+        return default
+    if not text.isdecimal():
+        raise ValueError(f"{name} must be a whole number of {unit} (0: no limit), not {text!r}")
+    return int(text)
+
+
 def request_token_limit(environ: Mapping[str, str] = os.environ) -> int:
     """The limit on a request's tokens: ``MAX_REQUEST_TOKENS_ENV`` as a whole number (0: no limit), or
     ``DEFAULT_MAX_REQUEST_TOKENS`` when it is unset or blank."""
-    text = environ.get(MAX_REQUEST_TOKENS_ENV, "").strip()
-    if not text:
-        return DEFAULT_MAX_REQUEST_TOKENS
-    if not text.isdecimal():
-        raise ValueError(f"{MAX_REQUEST_TOKENS_ENV} must be a whole number of tokens (0: no limit), not {text!r}")
-    return int(text)
+    return request_limit(MAX_REQUEST_TOKENS_ENV, DEFAULT_MAX_REQUEST_TOKENS, "tokens", environ)
+
+
+def request_image_limit(environ: Mapping[str, str] = os.environ) -> int:
+    """The limit on a request's images: ``MAX_REQUEST_IMAGES_ENV`` as a whole number (0: no limit), or
+    ``DEFAULT_MAX_REQUEST_IMAGES`` when it is unset or blank."""
+    return request_limit(MAX_REQUEST_IMAGES_ENV, DEFAULT_MAX_REQUEST_IMAGES, "images", environ)
+
+
+def image_copies(plan: Sequence[Encoded], request: Request) -> int:
+    """The images a request's sequences read, one vision pass each: a block layout's sequences each read the images
+    placed in them (the shared block's again in every one); a joint layout's each read all the request's images."""
+    legacy = len(images_of(request)[1])
+    return sum(len(part.images) if part.images is not None else legacy for part in plan)
 
 
 def screenshot_request() -> Request:
@@ -363,10 +389,13 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 256
 
     def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
-                 hasher: RequestHasher | None = None, max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS) -> None:
+                 hasher: RequestHasher | None = None, max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS,
+                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES) -> None:
         self.ranks, self.name, self.info = ranks, name, info
         #: The most tokens a request may run over all its sequences (0: no limit).
         self.max_request_tokens = max_request_tokens
+        #: The most images a request may read over all its sequences (0: no limit).
+        self.max_request_images = max_request_images
         #: Opt-in request/prefix hasher (``None`` when ``KARPO_LOG_HASH_SALT`` is unset, empty or whitespace-only).
         self.hasher: RequestHasher | None = RequestHasher.from_env() if hasher is None else hasher
         super().__init__(address, Handler)
@@ -443,11 +472,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001 - answer instead of dropping the connection
             log(event="request", status=500, error=type(error).__name__, stage="encode")
             return self._send(500, {"error": {"message": "the request could not be encoded"}})
-        needed, limit = sum(part.length for part in plan), self.server.max_request_tokens
+        needed, images = sum(part.length for part in plan), image_copies(plan, request)
+        parts = f" in {len(plan)} parts, each with the whole state and images" if len(plan) > 1 else ""
+        limit = self.server.max_request_tokens
         if limit and needed > limit:  # refused before it waits for a GPU
-            parts = f" in {len(plan)} parts, each with the whole state and images" if len(plan) > 1 else ""
             return self._error(422, f"the request needs {needed} tokens{parts}; the limit is {limit}", tokens=needed,
                                sequences=len(plan))
+        limit = self.server.max_request_images
+        if limit and images > limit:  # the same, for the vision passes the token count does not show
+            return self._error(422, f"the request needs {images} images{parts}; the limit is {limit}", tokens=needed,
+                               sequences=len(plan), images=images)
         running = time.perf_counter()
         ticket = Ticket(self.connection)
         try:
@@ -455,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:  # nobody to answer: the request did not run
             self.close_connection = True
             log(event="request", status=CLIENT_GONE, error="the client left before the request ran", tokens=needed,
-                sequences=len(plan), queue_ms=round(ticket.queue_ms, 1),
+                sequences=len(plan), images=images, queue_ms=round(ticket.queue_ms, 1),
                 total_ms=round((time.perf_counter() - start) * 1000, 1))
             return
         except ImageError as error:  # an image whose pixels do not decode, found when its pack was prepared
@@ -472,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
                          "answers": response["answers"], "usage": {"input_tokens": tokens, "output_tokens": 0}}, timing)
         hashes = self.server.hasher.hash_request(plan, request) if self.server.hasher is not None else {}
         log(event="request", status=200, questions=len(response["answers"]), tokens=tokens, sequences=len(plan),
-            encode_ms=round(encode_ms, 1), share_ms=round(shared, 1), model_ms=round(model_ms, 1),
+            images=images, encode_ms=round(encode_ms, 1), share_ms=round(shared, 1), model_ms=round(model_ms, 1),
             queue_ms=round(ticket.queue_ms, 1), total_ms=round((done - start) * 1000, 1), **hashes)
 
 
@@ -505,7 +539,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main() -> None:
     args = arguments()
-    max_request_tokens = request_token_limit()  # before loading: a value that does not read stops the server at once
+    # Before loading: a value that does not read stops the server at once.
+    max_request_tokens, max_request_images = request_token_limit(), request_image_limit()
     if args.backend == BACKEND_MLX:
         started = time.time()
         decider, warmup = load_decider(args.checkpoint, None, args.max_length, fp8=args.fp8,
@@ -517,9 +552,10 @@ def main() -> None:
         ranks = Ranks(Runner(decider, None), [])
         info = {"ranks": 1, "backend": BACKEND_MLX, "attention": decider.config.attention,
                 "path": path_name(False, False), "kernels": [], "max_length": decider.max_length,
-                "max_request_tokens": max_request_tokens}
+                "max_request_tokens": max_request_tokens, "max_request_images": max_request_images}
         log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
-        server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens)
+        server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
+                        max_request_images=max_request_images)
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
@@ -552,9 +588,10 @@ def main() -> None:
     info = {"ranks": world, "gpu": torch.cuda.get_device_name(device), "attention": decider.config.attention,
             "path": path_name(args.fp8, isinstance(decider.model, (gemma_graphs.Graphs, qwen_graphs.CudaGraphs))),
             "kernels": ["triton-attention"] if args.triton_attention else [], "max_length": decider.max_length,
-            "max_request_tokens": max_request_tokens}
+            "max_request_tokens": max_request_tokens, "max_request_images": max_request_images}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
-    server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens)
+    server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
+                    max_request_images=max_request_images)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

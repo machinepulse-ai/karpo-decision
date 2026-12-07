@@ -20,6 +20,9 @@ zstd = pytest.importorskip("compression.zstd" if sys.version_info >= (3, 14) els
 #: The sequences the fake decider plans for a question, by its key (any other: one of 7 tokens): "huge" passes the
 #: default limit on the tokens of a request by 2, "full" reaches it.
 SEQUENCES = {"huge": [60_001, 60_001], "full": [60_000, 60_000]}
+#: The images each of a question's sequences reads, by its key (any other: one sequence without images): "gallery"
+#: passes the default limit on a request's images by 1, "album" reaches it.
+IMAGES = {"gallery": [33, 32], "album": [32, 32]}
 
 
 class FakeDecider:
@@ -31,7 +34,13 @@ class FakeDecider:
         if request.get("images") == ["data:image/png;base64,broken"]:
             raise OSError("cannot identify image file")
         self.seen = request
-        return [types.SimpleNamespace(length=n) for key in request["questions"] for n in SEQUENCES.get(key, [7])]
+        plan = []
+        for key in request["questions"]:
+            if key in IMAGES:
+                plan += [types.SimpleNamespace(length=7, images=(None,) * n) for n in IMAGES[key]]
+            else:
+                plan += [types.SimpleNamespace(length=n, images=None) for n in SEQUENCES.get(key, [7])]
+        return plan
 
 
 class FakeRanks:
@@ -47,9 +56,12 @@ class FakeRanks:
 
 @pytest.fixture
 def post(request):
-    """POSTs to a server with the default limit on a request's tokens, or the one a test passes (``indirect``)."""
-    limit = getattr(request, "param", server.DEFAULT_MAX_REQUEST_TOKENS)
-    httpd = server.Server(("127.0.0.1", 0), FakeRanks(), "test", {}, max_request_tokens=limit)
+    """POSTs to a server with the default limits on a request's tokens and images, or those a test passes
+    (``indirect``: ``{"tokens": ..., "images": ...}``)."""
+    limits = getattr(request, "param", {})
+    httpd = server.Server(("127.0.0.1", 0), FakeRanks(), "test", {},
+                          max_request_tokens=limits.get("tokens", server.DEFAULT_MAX_REQUEST_TOKENS),
+                          max_request_images=limits.get("images", server.DEFAULT_MAX_REQUEST_IMAGES))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     def send(body, headers=None, data=None):
@@ -93,7 +105,7 @@ def test_a_request_at_the_limit_on_its_tokens_runs(post):
     assert post({"state": "page", "questions": {"full": QUESTION}})[0] == 200
 
 
-@pytest.mark.parametrize("post", [0], indirect=True)
+@pytest.mark.parametrize("post", [{"tokens": 0}], indirect=True)
 def test_a_limit_of_0_lets_a_request_of_any_size_run(post):
     assert post({"state": "page", "questions": {"huge": QUESTION}})[0] == 200
 
@@ -109,6 +121,38 @@ def test_the_limit_on_a_requests_tokens_comes_from_the_environment():
 def test_a_limit_that_is_not_a_whole_number_is_refused(value):
     with pytest.raises(ValueError, match=server.MAX_REQUEST_TOKENS_ENV):
         server.request_token_limit({server.MAX_REQUEST_TOKENS_ENV: value})
+    with pytest.raises(ValueError, match=server.MAX_REQUEST_IMAGES_ENV):
+        server.request_image_limit({server.MAX_REQUEST_IMAGES_ENV: value})
+
+
+def test_a_request_past_the_limit_on_its_images_answers_422(post):
+    status, body = post({"state": "page", "questions": {"gallery": QUESTION}})
+    assert status == 422
+    assert body["error"]["message"] == ("the request needs 65 images in 2 parts, each with the whole state and "
+                                        "images; the limit is 64")
+
+
+def test_a_request_at_the_limit_on_its_images_runs(post):
+    assert post({"state": "page", "questions": {"album": QUESTION}})[0] == 200
+
+
+@pytest.mark.parametrize("post", [{"images": 0}], indirect=True)
+def test_a_limit_of_0_lets_a_request_read_any_number_of_images(post):
+    assert post({"state": "page", "questions": {"gallery": QUESTION}})[0] == 200
+
+
+@pytest.mark.parametrize("post", [{"images": 3}], indirect=True)
+def test_a_request_in_one_sequence_past_the_limit_on_its_images_answers_422(post):
+    status, body = post({"state": "page", "questions": {"q": QUESTION},
+                         "images": ["data:image/png;base64,AAAA"] * 4})
+    assert status == 422 and body["error"]["message"] == "the request needs 4 images; the limit is 3"
+
+
+def test_the_limit_on_a_requests_images_comes_from_the_environment():
+    assert server.request_image_limit({}) == server.DEFAULT_MAX_REQUEST_IMAGES == 64
+    assert server.request_image_limit({server.MAX_REQUEST_IMAGES_ENV: " "}) == 64
+    assert server.request_image_limit({server.MAX_REQUEST_IMAGES_ENV: "32"}) == 32
+    assert server.request_image_limit({server.MAX_REQUEST_IMAGES_ENV: "0"}) == 0
 
 
 def test_a_request_outside_the_contract_answers_422(post):

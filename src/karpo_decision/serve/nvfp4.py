@@ -16,6 +16,8 @@ is ``global_scale`` * its absolute maximum / 6, and a value is ``code * scale / 
 
 from __future__ import annotations
 
+import functools
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,14 +35,27 @@ except ImportError:  # pragma: no cover - macOS and CPU-only builds
 
 E4M3 = torch.float8_e4m3fn
 E4M3_MAX = torch.finfo(E4M3).max
-#: The largest e2m1 magnitude (the magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4, 6 by their 3-bit codes).
-FP4_MAX = 6.0
+#: e2m1's magnitudes by their 3-bit code; the code's fourth bit is its sign.
+E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+FP4_MAX = E2M1[-1]
+SIGN_SHIFT = 3
+SIGN = 1 << SIGN_SHIFT
+#: The midpoints between consecutive magnitudes. Rounding to nearest, a value on one goes to the even code, as the
+#: hardware conversion does: up past an odd-numbered midpoint (``>=``), up only beyond an even-numbered one (``>``).
+MIDPOINTS = tuple((low + high) / 2 for low, high in zip(E2M1, E2M1[1:], strict=False))
+#: Two codes per byte, the first in the low four bits.
+PACK, NIBBLE_BITS = 2, 4
+NIBBLE_MASK = (1 << NIBBLE_BITS) - 1
 #: Inputs per e4m3 scale.
 GROUP = 16
-#: The 4-bit code's sign bit.
-SIGN = 8
-#: cuBLASLt's scale layout: tiles of 128 rows by 4 scales.
-TILE_ROWS, TILE_COLS = 128, 4
+#: cuBLASLt's block-scaling layout: tiles of 128 rows by 4 scales, a tile stored as 32 runs of 16 bytes, run r holding
+#: the 4 scales of rows r, r + 32, r + 64 and r + 96.
+TILE_ROWS, TILE_COLS, TILE_RUNS = 128, 4, 32
+TILE_BYTES = TILE_ROWS * TILE_COLS
+RUN_ROWS = TILE_ROWS // TILE_RUNS
+RUN_BYTES = RUN_ROWS * TILE_COLS
+#: gelu_pytorch_tanh: 0.5 * x * (1 + tanh(GELU_SCALE * (x + GELU_CUBIC * x^3))).
+GELU_SCALE, GELU_CUBIC = math.sqrt(2 / math.pi), 0.044715
 #: The compute capabilities with FP4 tensor cores (data center and workstation Blackwell).
 FP4_MAJORS = (10, 12)
 #: The name of the buffer holding the activation scale on a norm that feeds NVFP4 projections (``attach``).
@@ -59,11 +74,12 @@ def global_scale(amax: torch.Tensor) -> torch.Tensor:
 
 def _codes(q: torch.Tensor) -> torch.Tensor:
     """e2m1 codes of ``q`` (float32, |q| <= 6 up to the e4m3 rounding of its scale), rounded to nearest, ties to the
-    even code, as the hardware conversion rounds; beyond 6 saturates."""
+    even code (``MIDPOINTS``); beyond 6 saturates."""
     a = q.abs()
-    code = ((a > 0.25).to(torch.uint8) + (a >= 0.75) + (a > 1.25) + (a >= 1.75) + (a > 2.5) + (a >= 3.5)
-            + (a > 5.0))
-    return code | (torch.signbit(q).to(torch.uint8) << 3)
+    code = torch.zeros(a.shape, dtype=torch.uint8, device=a.device)
+    for index, midpoint in enumerate(MIDPOINTS):
+        code += (a >= midpoint) if index % 2 else (a > midpoint)
+    return code | (torch.signbit(q).to(torch.uint8) << SIGN_SHIFT)
 
 
 def _quantize(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -75,7 +91,7 @@ def _quantize(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch
     wide = scales.float()
     inverse = torch.where(wide > 0, scale / wide, torch.zeros_like(wide))
     codes = _codes(groups * inverse[..., None]).reshape(rows, width)
-    return codes[:, 0::2] | (codes[:, 1::2] << 4), scales
+    return codes[:, 0::PACK] | (codes[:, 1::PACK] << NIBBLE_BITS), scales
 
 
 def quantize(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -86,13 +102,18 @@ def quantize(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.
 def values(packed: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """(N, K) code * group scale of packed codes (N, K / 2) and their scales (N, K / 16), without the per-tensor
     scale: exact in bf16 (at most 6 significant bits)."""
-    codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(packed.shape[0], -1)
-    exponent, mantissa = ((codes >> 1) & 3).float(), (codes & 1).float()
-    magnitude = torch.where(exponent == 0, mantissa * 0.5, torch.exp2(exponent - 1) * (1 + mantissa * 0.5))
+    codes = torch.stack((packed & NIBBLE_MASK, packed >> NIBBLE_BITS), dim=-1).reshape(packed.shape[0], -1)
+    magnitude = _magnitudes(codes.device)[(codes & (SIGN - 1)).long()]
     signed = torch.where(codes >= SIGN, -magnitude, magnitude)
     rows, width = signed.shape
     grouped = signed.reshape(rows, width // GROUP, GROUP) * scales.float()[..., None]
     return grouped.reshape(rows, width).to(dtype)
+
+
+@functools.cache
+def _magnitudes(device: torch.device) -> torch.Tensor:
+    """``E2M1`` on ``device``, made once per device (before any CUDA graph captures it)."""
+    return torch.tensor(E2M1, dtype=torch.float32, device=device)
 
 
 def dequantize(packed: torch.Tensor, scales: torch.Tensor, scale: torch.Tensor,
@@ -109,7 +130,7 @@ def swizzle(scales: torch.Tensor) -> torch.Tensor:
     if (rows, cols) != (padded_rows, padded_cols):
         raw = F.pad(raw, (0, padded_cols - cols, 0, padded_rows - rows))
     tiles = raw.view(padded_rows // TILE_ROWS, TILE_ROWS, padded_cols // TILE_COLS, TILE_COLS).permute(0, 2, 1, 3)
-    return tiles.reshape(-1, 4, 32, TILE_COLS).transpose(1, 2).reshape(-1).view(E4M3).contiguous()
+    return tiles.reshape(-1, RUN_ROWS, TILE_RUNS, TILE_COLS).transpose(1, 2).reshape(-1).view(E4M3).contiguous()
 
 
 #: Like ``fused``'s ops, in one kernel on GPU, compiled for static widths with only the sequence (dimension 1) dynamic.
@@ -131,22 +152,34 @@ def _gelu_mul_fp4(gate: torch.Tensor, up: torch.Tensor, scale: torch.Tensor) -> 
 norm_fp4 = fused._on_gpu(_norm_fp4, emulate_precision_casts=True)
 gelu_mul_fp4 = fused._on_gpu(_gelu_mul_fp4, emulate_precision_casts=True)
 
-#: Inputs per program step of the Triton quantization (a multiple of 64: four groups per scale tile column).
+#: Inputs per program step of the Triton quantization (a multiple of ``GROUP * TILE_COLS``).
 KERNEL_BLOCK = 256
+#: The named constants the kernel reads, as its constexpr arguments.
+KERNEL_CONSTANTS = {"GROUP": GROUP, "FP4_MAX": FP4_MAX, "E4M3_MAX": E4M3_MAX, "MIDPOINTS": MIDPOINTS,
+                    "SIGN_SHIFT": SIGN_SHIFT, "PACK": PACK, "NIBBLE_BITS": NIBBLE_BITS, "TILE_ROWS": TILE_ROWS,
+                    "TILE_COLS": TILE_COLS, "TILE_RUNS": TILE_RUNS, "TILE_BYTES": TILE_BYTES,
+                    "RUN_BYTES": RUN_BYTES, "GELU_SCALE": GELU_SCALE, "GELU_CUBIC": GELU_CUBIC}
 
 if triton is not None:
 
     @triton.jit
     def _quantize_kernel(x_ptr, weight_ptr, packed_ptr, scales_ptr, swizzled_ptr, scale_ptr, rows, width, eps,
-                         NORM: tl.constexpr, WEIGHTED: tl.constexpr, GATED: tl.constexpr, BLOCK: tl.constexpr):
+                         NORM: tl.constexpr, WEIGHTED: tl.constexpr, GATED: tl.constexpr, BLOCK: tl.constexpr,
+                         GROUP: tl.constexpr, FP4_MAX: tl.constexpr, E4M3_MAX: tl.constexpr, MIDPOINTS: tl.constexpr,
+                         SIGN_SHIFT: tl.constexpr, PACK: tl.constexpr, NIBBLE_BITS: tl.constexpr,
+                         TILE_ROWS: tl.constexpr, TILE_COLS: tl.constexpr, TILE_RUNS: tl.constexpr,
+                         TILE_BYTES: tl.constexpr, RUN_BYTES: tl.constexpr, GELU_SCALE: tl.constexpr,
+                         GELU_CUBIC: tl.constexpr):
         """One row per program, ``BLOCK`` inputs per step: the row (with ``NORM``, its RMS norm; with ``GATED``,
         gelu_tanh(x) * up, ``weight_ptr`` holding ``up``) rounded to bf16, then ``_quantize``'s codes and group
-        scales, the scales written twice (row-major and in cuBLASLt's layout). Rows past ``rows`` up to the next
-        multiple of 128 only zero their scales in that layout."""
+        scales, the scales written twice (row-major and in cuBLASLt's layout, ``swizzle``'s). Rows past ``rows`` up to
+        the next multiple of ``TILE_ROWS`` only zero their scales in that layout. The constants are the module's
+        (``KERNEL_CONSTANTS``)."""
         row = tl.program_id(0)
-        groups = width // 16
-        tile = (row // 128) * (groups // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4
-        group = tl.arange(0, BLOCK // 16)
+        groups = width // GROUP
+        tile = ((row // TILE_ROWS) * (groups // TILE_COLS) * TILE_BYTES + (row % TILE_RUNS) * RUN_BYTES
+                + ((row % TILE_ROWS) // TILE_RUNS) * TILE_COLS)
+        group = tl.arange(0, BLOCK // GROUP)
         if row < rows:
             scale = tl.load(scale_ptr)
             step = tl.arange(0, BLOCK)
@@ -167,32 +200,35 @@ if triton is not None:
                     v = v.to(tl.bfloat16).to(tl.float32)
                 if GATED:
                     up = tl.load(weight_ptr + row * width + start + step, mask=inside, other=0.0).to(tl.float32)
-                    inner = 0.7978845608028654 * (v + 0.044715 * v * v * v)
+                    inner = GELU_SCALE * (v + GELU_CUBIC * v * v * v)
                     v = (0.5 * v * (1.0 + libdevice.tanh(inner)) * up).to(tl.bfloat16).to(tl.float32)
-                v = tl.reshape(v, (BLOCK // 16, 16))
+                v = tl.reshape(v, (BLOCK // GROUP, GROUP))
                 peak = tl.max(tl.abs(v), axis=1)
-                group_scale = tl.minimum(peak * (scale / 6.0), 448.0).to(tl.float8e4nv)
+                group_scale = tl.minimum(peak * (scale / FP4_MAX), E4M3_MAX).to(tl.float8e4nv)
                 wide = group_scale.to(tl.float32)
                 factor = tl.where(wide > 0, tl.fdiv(tl.zeros_like(wide) + scale, wide, ieee_rounding=True), 0.0)
                 q = v * factor[:, None]
                 a = tl.abs(q)
-                code = ((a > 0.25).to(tl.uint8) + (a >= 0.75).to(tl.uint8) + (a > 1.25).to(tl.uint8)
-                        + (a >= 1.75).to(tl.uint8) + (a > 2.5).to(tl.uint8) + (a >= 3.5).to(tl.uint8)
-                        + (a > 5.0).to(tl.uint8))
-                code = code | ((q.to(tl.int32, bitcast=True) < 0).to(tl.uint8) << 3)
-                low, high = tl.split(tl.reshape(code, (BLOCK // 2, 2)))
-                half = tl.arange(0, BLOCK // 2)
-                tl.store(packed_ptr + row * (width // 2) + start // 2 + half, low | (high << 4),
-                         mask=start + 2 * half < width)
-                g = start // 16 + group
+                code = tl.zeros((BLOCK // GROUP, GROUP), tl.uint8)
+                for index in tl.static_range(len(MIDPOINTS)):
+                    if index % 2:
+                        code += (a >= MIDPOINTS[index]).to(tl.uint8)
+                    else:
+                        code += (a > MIDPOINTS[index]).to(tl.uint8)
+                code = code | ((q.to(tl.int32, bitcast=True) < 0).to(tl.uint8) << SIGN_SHIFT)
+                low, high = tl.split(tl.reshape(code, (BLOCK // PACK, PACK)))
+                byte = tl.arange(0, BLOCK // PACK)
+                tl.store(packed_ptr + row * (width // PACK) + start // PACK + byte, low | (high << NIBBLE_BITS),
+                         mask=start + PACK * byte < width)
+                g = start // GROUP + group
                 raw = group_scale.to(tl.uint8, bitcast=True)
                 tl.store(scales_ptr + row * groups + g, raw, mask=g < groups)
-                tl.store(swizzled_ptr + tile + (g // 4) * 512 + g % 4, raw, mask=g < groups)
+                tl.store(swizzled_ptr + tile + (g // TILE_COLS) * TILE_BYTES + g % TILE_COLS, raw, mask=g < groups)
         else:
             for start in range(0, width, BLOCK):
-                g = start // 16 + group
-                tl.store(swizzled_ptr + tile + (g // 4) * 512 + g % 4, tl.zeros((BLOCK // 16,), tl.uint8),
-                         mask=g < groups)
+                g = start // GROUP + group
+                tl.store(swizzled_ptr + tile + (g // TILE_COLS) * TILE_BYTES + g % TILE_COLS,
+                         tl.zeros((BLOCK // GROUP,), tl.uint8), mask=g < groups)
 
 
 def _kernel_quantize(x: torch.Tensor, scale: torch.Tensor, norm: Any = None,
@@ -200,12 +236,12 @@ def _kernel_quantize(x: torch.Tensor, scale: torch.Tensor, norm: Any = None,
     """``x`` (..., K) quantized by the Triton kernel: after ``norm`` (a ``Gemma4RMSNorm``) when given, or as the gate
     of ``gelu_tanh(x) * up``; None where the kernel does not run (no Triton, not CUDA, K not a multiple of 64)."""
     width = x.shape[-1]
-    if triton is None or not x.is_cuda or width % (4 * GROUP):
+    if triton is None or not x.is_cuda or width % (TILE_COLS * GROUP):
         return None
     flat = x.reshape(-1, width).contiguous()
     rows = flat.shape[0]
     padded = -(-rows // TILE_ROWS) * TILE_ROWS
-    packed = torch.empty(rows, width // 2, dtype=torch.uint8, device=x.device)
+    packed = torch.empty(rows, width // PACK, dtype=torch.uint8, device=x.device)
     scales = torch.empty(rows, width // GROUP, dtype=torch.uint8, device=x.device)
     swizzled = torch.empty(padded * width // GROUP, dtype=torch.uint8, device=x.device)
     weight = norm.weight if norm is not None and norm.with_scale else None
@@ -214,7 +250,7 @@ def _kernel_quantize(x: torch.Tensor, scale: torch.Tensor, norm: Any = None,
     if padded:
         _quantize_kernel[(padded,)](flat, flat if second is None else second, packed, scales, swizzled, scale, rows,
                                     width, eps, NORM=norm is not None, WEIGHTED=weight is not None,
-                                    GATED=up is not None, BLOCK=KERNEL_BLOCK)
+                                    GATED=up is not None, BLOCK=KERNEL_BLOCK, **KERNEL_CONSTANTS)
     return Quantized(packed, scales.view(E4M3), scale, x.shape, x.dtype, swizzled.view(E4M3))
 
 

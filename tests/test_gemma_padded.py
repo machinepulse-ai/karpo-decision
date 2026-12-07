@@ -1,8 +1,8 @@
 """The padded pass of the CUDA-graph path (``PaddedPlan``) against the plain packed forward, on the tiny random Gemma 4
-of ``test_gemma_blocks`` on CPU with reference kernels: one single-block sequence padded to a bucket, bidirectional and
-causal, lengths inside, one short of and at the bucket; the padding's token ids change nothing."""
+of ``test_gemma_blocks`` on CPU (using the non-CUDA fallbacks, with ``global_attention.padded`` swapped for a CPU
+reference): one single-block sequence padded to a bucket, bidirectional and causal, lengths inside, one short of and at
+the bucket; the padding's token ids change nothing."""
 
-import contextlib
 import types
 
 import pytest
@@ -10,9 +10,9 @@ import torch
 import torch.nn.functional as F
 
 pytest.importorskip("transformers.models.gemma4")
-from test_gemma_blocks import model, sequence, varlen_reference  # noqa: E402, F401  (module-scoped fixture)
+from test_gemma_blocks import model, sequence  # noqa: E402, F401  (module-scoped fixture)
 
-from karpo_decision.families.gemma import global_attention, sliding_attention  # noqa: E402
+from karpo_decision.families.gemma import global_attention  # noqa: E402
 from karpo_decision.families.gemma import packed as gp  # noqa: E402
 from karpo_decision.model.packed import Pack, pack  # noqa: E402
 
@@ -35,9 +35,7 @@ def padded_reference(query, key, value, cu, size, causal, scale):
 
 @pytest.fixture
 def kernels(monkeypatch):
-    monkeypatch.setattr(sliding_attention, "varlen_attn", varlen_reference)
     monkeypatch.setattr(global_attention, "padded", padded_reference)
-    monkeypatch.setattr(gp, "sdpa_kernel", lambda *_: contextlib.nullcontext())
 
 
 def padded_forward(packed, s, size, pad_ids):

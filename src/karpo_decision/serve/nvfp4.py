@@ -210,10 +210,11 @@ def _kernel_quantize(x: torch.Tensor, scale: torch.Tensor, norm: Any = None,
     swizzled = torch.empty(padded * width // GROUP, dtype=torch.uint8, device=x.device)
     weight = norm.weight if norm is not None and norm.with_scale else None
     second = up.reshape(-1, width).contiguous() if up is not None else weight
+    eps = float(fused.norm_eps(norm)) if norm is not None else 0.0
     if padded:
         _quantize_kernel[(padded,)](flat, flat if second is None else second, packed, scales, swizzled, scale, rows,
-                                    width, float(norm.eps) if norm is not None else 0.0, NORM=norm is not None,
-                                    WEIGHTED=weight is not None, GATED=up is not None, BLOCK=KERNEL_BLOCK)
+                                    width, eps, NORM=norm is not None, WEIGHTED=weight is not None,
+                                    GATED=up is not None, BLOCK=KERNEL_BLOCK)
     return Quantized(packed, scales.view(E4M3), scale, x.shape, x.dtype, swizzled.view(E4M3))
 
 
@@ -305,7 +306,7 @@ def norm(module: Any, x: torch.Tensor) -> Quantized | torch.Tensor:
     quantized = _kernel_quantize(x, scale, module)
     if quantized is not None:
         return quantized
-    packed, scales = norm_fp4(x, weight, module.eps, scale)
+    packed, scales = norm_fp4(x, weight, fused.norm_eps(module), scale)
     return Quantized(packed, scales, scale, x.shape, x.dtype)
 
 

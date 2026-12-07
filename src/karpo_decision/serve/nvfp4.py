@@ -360,15 +360,15 @@ def mlp(module: Any, x: Quantized) -> torch.Tensor:
 
 def attach(model: Any) -> None:
     """``norm`` and ``mlp`` as the ``norm_input`` and ``mlp`` hooks of ``model`` (a Gemma ``Packed`` whose decoder
-    projections are ``Nvfp4Linear``), each norm holding the input scale of the projections it feeds: they read one
-    activation, so they share it (``karpo_decision.quantize`` and llm-compressor calibrate it once)."""
+    projections are ``Nvfp4Linear``), each norm holding the input scale of the projections it feeds, which read one
+    activation and so share it (``karpo_decision.quantize`` writes one). Where they do not, the norm leaves its output
+    in bf16 and each projection quantizes it with its own scale."""
     for layer in model.layers:
         attn, ffn = layer.self_attn, layer.mlp
         for norm_module, readers in ((layer.input_layernorm, (attn.q_proj, attn.k_proj, attn.v_proj)),
                                      (layer.pre_feedforward_layernorm, (ffn.gate_proj, ffn.up_proj))):
             readers = [r for r in readers if r is not None]
             scale = readers[0].input_scale
-            if any(not torch.equal(r.input_scale, scale) for r in readers[1:]):
-                raise ValueError("projections reading one activation must share its input scale")
-            norm_module.register_buffer(INPUT_SCALE, scale, persistent=False)
+            if all(torch.equal(r.input_scale, scale) for r in readers[1:]):
+                norm_module.register_buffer(INPUT_SCALE, scale, persistent=False)
     model.norm_input, model.mlp = norm, mlp

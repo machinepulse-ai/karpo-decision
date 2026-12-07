@@ -289,6 +289,19 @@ def test_nvfp4_copy_loads_without_bf16_projections(source, nvfp4_copy):
     assert decider.decide(requests[0])["answers"].keys() == requests[0]["questions"].keys()
 
 
+def test_projections_with_their_own_input_scales_quantize_their_input_themselves(nvfp4_copy):
+    ckpt = checkpoints.load(nvfp4_copy, "cpu")
+    k_proj = ckpt.backbone.language_model.layers[0].self_attn.k_proj
+    k_proj.input_scale = k_proj.input_scale * 2  # unlike q's and v's: no shared quantization for their norm
+    k_proj.input_factor = 1.0 / k_proj.input_scale
+    decider = Decider(ckpt)
+    layer = decider.model.layers[0]
+    assert not hasattr(layer.input_layernorm, nvfp4.INPUT_SCALE)
+    assert hasattr(layer.pre_feedforward_layernorm, nvfp4.INPUT_SCALE)
+    logits = decider.question_logits([REQUESTS[0]])[0]
+    assert all(torch.isfinite(row).all() for row in logits.values())
+
+
 def test_a_copy_missing_a_tensor_is_refused(nvfp4_copy, tmp_path):
     import shutil
 

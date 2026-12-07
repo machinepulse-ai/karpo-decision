@@ -13,6 +13,14 @@ export EXTRA_ARGS="${EXTRA_ARGS---fp8 --triton-attention}"
 export PORT="${PORT:-8000}"
 export INTERNAL_PORT="${INTERNAL_PORT:-18440}"
 export HF_DOWNLOAD_WORKERS="${HF_DOWNLOAD_WORKERS:-4}"
+# Seconds nginx waits for the server's response: just above a 60 s caller timeout, so a request is given up only
+# once its caller has left; the server then drops it if it has not reached the GPU yet.
+export PROXY_READ_TIMEOUT="${PROXY_READ_TIMEOUT:-65}"
+if [[ ! "${PROXY_READ_TIMEOUT}" =~ ^[0-9]+$ ]] || (( 10#${PROXY_READ_TIMEOUT} == 0 )); then
+    echo "PROXY_READ_TIMEOUT must be a positive whole number of seconds, not '${PROXY_READ_TIMEOUT}'" >&2
+    exit 1
+fi
+PROXY_READ_TIMEOUT=$((10#${PROXY_READ_TIMEOUT}))
 
 echo "=== [entrypoint] startup diagnostics ==="
 date -u
@@ -26,8 +34,10 @@ python3 -c 'import torch; avail = torch.cuda.is_available(); cap = torch.cuda.ge
 mkdir -p "${HF_HOME}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" \
     /tmp/nginx_body /tmp/nginx_proxy /tmp/nginx_fastcgi /tmp/nginx_uwsgi /tmp/nginx_scgi
 
-echo "=== [entrypoint] rendering and starting nginx on port ${PORT} -> 127.0.0.1:${INTERNAL_PORT} ==="
+echo "=== [entrypoint] rendering and starting nginx on port ${PORT} -> 127.0.0.1:${INTERNAL_PORT}" \
+    "(read timeout ${PROXY_READ_TIMEOUT}s) ==="
 sed -e "s/__PORT__/${PORT}/g" -e "s/__INTERNAL_PORT__/${INTERNAL_PORT}/g" \
+    -e "s/__PROXY_READ_TIMEOUT__/${PROXY_READ_TIMEOUT}/g" \
     /opt/karpo-decision/nginx.conf.template > /tmp/nginx.conf
 nginx -t -c /tmp/nginx.conf
 nginx -c /tmp/nginx.conf

@@ -53,6 +53,7 @@ ENV MODEL_ID=MachinePulseAI/karpo-decision-31B \
     EXTRA_ARGS="--fp8 --triton-attention" \
     PORT=8000 \
     INTERNAL_PORT=18440 \
+    PROXY_READ_TIMEOUT=65 \
     HF_DOWNLOAD_WORKERS=4
 
 EXPOSE 8000

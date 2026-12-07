@@ -139,7 +139,9 @@ docker run --gpus all -v <checkpoint dir>:/checkpoint -p 18440:18440 karpo-decis
 ```
 
 `deploy/31b/` builds a serving image for the 31B: the checkpoint downloaded from Hugging Face at start, FP8 and the
-Triton attention kernel, and nginx on port 8000 in front of the server, buffering each request body:
+Triton attention kernel, and nginx on port 8000 in front of the server, buffering each request body. nginx gives up on
+a request `PROXY_READ_TIMEOUT` seconds after handing it to the server (65 by default, just above a 60 s client
+timeout), and the server then drops it if it is still waiting for the GPU:
 
 ```bash
 docker build --platform linux/amd64 -f deploy/31b/Dockerfile -t karpo-decision-31b .

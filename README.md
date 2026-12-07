@@ -138,6 +138,13 @@ docker run --gpus all -v <checkpoint dir>:/checkpoint -p 18440:18440 karpo-decis
     torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkpoint /checkpoint --host 0.0.0.0
 ```
 
+`deploy/31b/` builds a serving image for the 31B: the checkpoint downloaded from Hugging Face at start, FP8 and the
+Triton attention kernel, and nginx on port 8000 in front of the server, buffering each request body:
+
+```bash
+docker build --platform linux/amd64 -f deploy/31b/Dockerfile -t karpo-decision-31b .
+```
+
 ### Opt-in paths by checkpoint
 
 Same top answer as the plain path, and latency per request once the kernels are compiled (median / mean), one request

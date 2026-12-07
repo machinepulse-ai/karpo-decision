@@ -23,10 +23,11 @@ GROUP_TIMEOUT_SECONDS = 120
 
 class FakeRunner:
     def __init__(self, name="rank 0"):
-        self.decider, self.name, self.ran = types.SimpleNamespace(), name, []
+        self.decider, self.name, self.ran, self.tickets = types.SimpleNamespace(), name, [], []
 
-    def run(self, questions, plan):
+    def run(self, questions, plan, ticket=None):
         self.ran.append(questions)
+        self.tickets.append(ticket)
         return {"by": self.name, "questions": questions, "plan": plan}
 
 
@@ -34,10 +35,11 @@ class FakeChannel:
     """Answers as its rank would: the response, or the error's name and message."""
 
     def __init__(self, name, error=None):
-        self.name, self.error, self.sent, self.lock = name, error, [], threading.Lock()
+        self.name, self.error, self.sent, self.tickets, self.lock = name, error, [], [], threading.Lock()
 
-    def call(self, message):
+    def call(self, message, ticket=None):
         self.sent.append(message)
+        self.tickets.append(ticket)
         return ((None, self.error) if self.error else ({"by": self.name, "questions": message[0]}, None)), 1.5
 
     def send(self, message):
@@ -63,6 +65,14 @@ def test_requests_go_to_rank_0_and_to_the_other_ranks_in_turn():
     assert ranks.run({"a": 1}, ["plan"]) == ({"by": "rank 0", "questions": {"a": 1}, "plan": ["plan"]}, 0.0)
     assert ranks.run({"b": 2}, ["plan"]) == ({"by": "rank 1", "questions": {"b": 2}}, 1.5)
     assert runner.ran == [{"a": 1}] and channel.sent == [({"b": 2}, ["plan"])] and ranks.busy == [0, 0]
+
+
+def test_a_request_takes_its_ticket_to_the_rank_it_waits_for():
+    runner, channel, first, second = FakeRunner(), FakeChannel("rank 1"), server.Ticket(), server.Ticket()
+    ranks = server.Ranks(runner, [channel])
+    ranks.run({"a": 1}, ["plan"], first)
+    ranks.run({"b": 2}, ["plan"], second)
+    assert runner.tickets == [first] and channel.tickets == [second]
 
 
 def test_a_rank_that_failed_raises_and_frees_its_slot():
@@ -102,7 +112,7 @@ class SlowRunner:
     def __init__(self, rank):
         self.decider, self.rank = None, rank
 
-    def run(self, questions, plan):
+    def run(self, questions, plan, ticket=None):
         if questions.get("fail"):
             raise ValueError("refused")
         if questions.get("image"):

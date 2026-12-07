@@ -37,7 +37,7 @@ class FakeDecider:
 class FakeRanks:
     decider = FakeDecider()
 
-    def run(self, questions, plan):
+    def run(self, questions, plan, ticket=None):
         if "undecodable" in questions:
             raise ImageError("an image does not decode: image file is truncated")
         if "crash" in questions:

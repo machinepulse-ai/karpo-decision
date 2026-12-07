@@ -31,7 +31,7 @@ class Decider:
 class Ranks:
     decider = Decider()
 
-    def run(self, questions, plan):
+    def run(self, questions, plan, ticket=None):
         return {"answers": ANSWERS, "usage": {"input_tokens": 600}}, 0.0
 
 

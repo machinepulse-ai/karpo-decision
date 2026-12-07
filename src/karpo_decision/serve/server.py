@@ -17,8 +17,10 @@ checkpoint on its own GPU and runs one request at a time: with ``--nproc_per_nod
 rank with the fewest in flight, itself included, handing the encoded sequences to that rank over a CPU (gloo) group of
 the two and getting the answers back the same way; it listens once every rank has loaded. A request's first pack gets
 its image pixels, on the rank that runs it, while that rank's GPU runs the request before it (``Decider.prepare``,
-``PREPARED_AHEAD``). The ``Server-Timing`` header gives the request's encode, share (the hand-over) and model (passes,
-readout, answers) times in milliseconds. Each request is logged as one JSON line without content; when
+``PREPARED_AHEAD``). The ``Server-Timing`` header gives the request's encode, share (the hand-over), model (the wait for
+the GPU, passes, readout, answers) and queue (the part of model spent waiting) times in milliseconds. A request whose
+client has closed or reset its connection by the time it gets a slot to prepare in or the GPU does not run: it is
+logged with status ``CLIENT_GONE``, without an answer. Each request is logged as one JSON line without content; when
 ``KARPO_LOG_HASH_SALT`` is set to a non-empty, non-whitespace value, successful ``POST /v1/systemone`` logs also
 include opt-in salted 64-bit request, shared-block, state, prefix and image hashes (``serve/hashing.py``; disabled
 completely when unset, empty or whitespace-only).
@@ -41,15 +43,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime
 import io
 import json
 import os
+import select
 import signal
+import socket
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -80,6 +85,8 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 #: ``MAX_REQUEST_TOKENS_ENV`` (0: no limit).
 MAX_REQUEST_TOKENS_ENV = "KARPO_MAX_REQUEST_TOKENS"
 DEFAULT_MAX_REQUEST_TOKENS = 120_000
+#: The status a request is logged with when its client left before it ran (nginx's for a client that closed first).
+CLIENT_GONE = 499
 #: The screenshot warm-up: a blank page as a JPEG data URL in the state, with one question.
 SCREENSHOT_WARMUP_SIZE = (768, 480)
 SCREENSHOT_WARMUP_GREY = (200, 200, 200)
@@ -180,6 +187,42 @@ def check_images(request: Request) -> None:
             raise AssetError("an image must be a data:image/... URL")
 
 
+def connected(connection: socket.socket) -> bool:
+    """Whether the client is still on ``connection``, without waiting: its request has been read whole, so the
+    connection has nothing to read unless the client ended it (closed: the end of the stream; reset: an error) or
+    sent its next request."""
+    poller = select.poll()
+    poller.register(connection, select.POLLIN)
+    if not poller.poll(0):
+        return True
+    try:
+        return bool(connection.recv(1, socket.MSG_PEEK))
+    except OSError:
+        return False
+
+
+class ClientGone(Exception):
+    """The client left while its request waited for a GPU: the request does not run."""
+
+
+class Ticket:
+    """A request's place in line for a GPU: the milliseconds it waited for the locks in front of it (``queue_ms``),
+    and its client's connection, checked as it takes each one (``None``: no client to check)."""
+
+    def __init__(self, connection: socket.socket | None = None) -> None:
+        self.connection, self.queue_ms = connection, 0.0
+
+    @contextlib.contextmanager
+    def take(self, lock: contextlib.AbstractContextManager[Any]) -> Iterator[None]:
+        """Holds ``lock`` once it is free, unless the client has left by then (``ClientGone``)."""
+        start = time.perf_counter()
+        with lock:
+            self.queue_ms += (time.perf_counter() - start) * 1000
+            if self.connection is not None and not connected(self.connection):
+                raise ClientGone
+            yield
+
+
 class Runner:
     """Runs one request at a time on this rank's GPU."""
 
@@ -188,12 +231,14 @@ class Runner:
         self.lock = threading.Lock()
         self.ahead = threading.Semaphore(PREPARED_AHEAD)
 
-    def run(self, questions: dict[str, Any], plan: list[Encoded]) -> dict[str, Any]:
+    def run(self, questions: dict[str, Any], plan: list[Encoded], ticket: Ticket | None = None) -> dict[str, Any]:
         """The plan's first pack gets its pixels before the GPU lock, so they are made while the GPU runs the request
-        before it."""
-        with self.ahead:
+        before it. A request whose client has left by the time it gets a slot to prepare in, or the GPU, stops there
+        (``Ticket.take``)."""
+        ticket = Ticket() if ticket is None else ticket
+        with ticket.take(self.ahead):
             prepared = self.decider.prepare(plan)
-            with self.lock:
+            with ticket.take(self.lock):
                 torch.cuda.set_device(self.device)
                 return self.decider.decide({"state": None, "questions": questions}, plans=[prepared])
 
@@ -213,9 +258,10 @@ class Channel:
         dist.broadcast_object_list(box, src=self.rank, group=self.group)
         return box[0]
 
-    def call(self, message: Any) -> tuple[Any, float]:
-        """The rank's reply, and the milliseconds spent handing the message over."""
-        with self.lock:
+    def call(self, message: Any, ticket: Ticket | None = None) -> tuple[Any, float]:
+        """The rank's reply, and the milliseconds spent handing the message over: nothing is handed over once the
+        ticket's client has left (``Ticket.take``)."""
+        with (Ticket() if ticket is None else ticket).take(self.lock):
             start = time.perf_counter()
             self.send(message)
             shared = (time.perf_counter() - start) * 1000
@@ -244,13 +290,15 @@ class Ranks:
         with self.lock:
             self.busy[slot] -= 1
 
-    def run(self, questions: dict[str, Any], plan: list[Encoded]) -> tuple[dict[str, Any], float]:
-        """The response and the milliseconds spent handing the plan to the rank that ran it."""
+    def run(self, questions: dict[str, Any], plan: list[Encoded],
+            ticket: Ticket | None = None) -> tuple[dict[str, Any], float]:
+        """The response and the milliseconds spent handing the plan to the rank that ran it; ``ticket`` waits with
+        the request for that rank's GPU."""
         slot = self.pick()
         try:
             if slot == 0:
-                return self.runner.run(questions, plan), 0.0
-            (response, error), shared = self.channels[slot - 1].call((questions, plan))
+                return self.runner.run(questions, plan, ticket), 0.0
+            (response, error), shared = self.channels[slot - 1].call((questions, plan), ticket)
             if error:
                 name, message = error
                 if name == ImageError.__name__:  # an image of the request does not decode: its fault, a 400
@@ -379,8 +427,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(422, f"the request needs {needed} tokens{parts}; the limit is {limit}", tokens=needed,
                                sequences=len(plan))
         running = time.perf_counter()
+        ticket = Ticket(self.connection)
         try:
-            response, shared = self.server.ranks.run(request["questions"], plan)
+            response, shared = self.server.ranks.run(request["questions"], plan, ticket)
+        except ClientGone:  # nobody to answer: the request did not run
+            self.close_connection = True
+            log(event="request", status=CLIENT_GONE, error="the client left before the request ran", tokens=needed,
+                sequences=len(plan), queue_ms=round(ticket.queue_ms, 1),
+                total_ms=round((time.perf_counter() - start) * 1000, 1))
+            return
         except ImageError as error:  # an image whose pixels do not decode, found when its pack was prepared
             return self._error(400, str(error))
         except Exception as error:  # noqa: BLE001 - one failed request must not stop the server
@@ -388,14 +443,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": {"message": "inference failed"}})
         done = time.perf_counter()
         encode_ms, model_ms = (running - encoding) * 1000, (done - running) * 1000 - shared
-        timing = f"encode;dur={encode_ms:.1f}, share;dur={shared:.1f}, model;dur={model_ms:.1f}"
+        timing = (f"encode;dur={encode_ms:.1f}, share;dur={shared:.1f}, model;dur={model_ms:.1f}, "
+                  f"queue;dur={ticket.queue_ms:.1f}")
         tokens = response["usage"]["input_tokens"]
         self._send(200, {"id": f"decision-{uuid.uuid4().hex}", "model": self.server.name,
                          "answers": response["answers"], "usage": {"input_tokens": tokens, "output_tokens": 0}}, timing)
         hashes = self.server.hasher.hash_request(plan, request) if self.server.hasher is not None else {}
         log(event="request", status=200, questions=len(response["answers"]), tokens=tokens, sequences=len(plan),
             encode_ms=round(encode_ms, 1), share_ms=round(shared, 1), model_ms=round(model_ms, 1),
-            total_ms=round((done - start) * 1000, 1), **hashes)
+            queue_ms=round(ticket.queue_ms, 1), total_ms=round((done - start) * 1000, 1), **hashes)
 
 
 def positive(text: str) -> int:

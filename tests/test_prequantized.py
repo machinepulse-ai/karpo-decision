@@ -451,6 +451,8 @@ def test_copies_with_options_load_and_answer(source, statistics, tmp_path, optio
     smoothed = {f"language_model.layers.{i}.{norm}.weight" for i in range(len(TYPES))
                 for norm in ("input_layernorm", "pre_feedforward_layernorm")}
     assert changed == (smoothed if "smoothing_alpha" in options else set())
+    notice = (tmp_path / "copy" / "NOTICE").read_text()
+    assert ("With SmoothQuant (alpha 0.5)" in notice) == ("smoothing_alpha" in options)
     logits = Decider(checkpoints.load(tmp_path / "copy", "cpu")).question_logits([REQUESTS[0]])[0]
     assert all(torch.isfinite(row).all() for row in logits.values())
 

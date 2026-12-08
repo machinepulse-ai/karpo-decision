@@ -77,6 +77,17 @@ This folder is a quantized copy of {source}: the text decoder's linear projectio
 karpo_decision.quantize. Token embeddings, norms, layer scalars, vision weights, the readout, the tokenizer and the
 decision configuration are unchanged.
 """
+#: A smoothed copy's notice: the norms SmoothQuant changed (``smooth``) are named.
+SMOOTHED_MODIFICATION_NOTICE = """
+---
+Modification notice ({name})
+
+This folder is a quantized copy of {source}: the text decoder's linear projections were quantized to {scheme} with
+karpo_decision.quantize. With SmoothQuant (alpha {alpha}), the weights of each layer's input_layernorm and
+pre_feedforward_layernorm were divided by per-channel factors that the projections reading them absorb. Token
+embeddings, the other norms, layer scalars, vision weights, the readout, the tokenizer and the decision configuration
+are unchanged.
+"""
 #: Projections that read one activation: they share their per-tensor weight and input scales in NVFP4.
 SIBLINGS = (("q_proj", "k_proj", "v_proj"), ("gate_proj", "up_proj"))
 #: Calibration requests per ``Decider.decide`` call.
@@ -464,8 +475,9 @@ def quantize(source: str | Path, target: str | Path, scheme: str, calibration: s
         shutil.copytree(source / LICENSES_DIR, partial / LICENSES_DIR)
     if (source / NOTICE_FILE).is_file():
         notice = (source / NOTICE_FILE).read_text(encoding=ENCODING).rstrip("\n") + "\n"
-        (partial / NOTICE_FILE).write_text(notice + MODIFICATION_NOTICE.format(
-            name=target.name, source=source.name, scheme=written.upper()), encoding=ENCODING)
+        template = MODIFICATION_NOTICE if smoothing_alpha is None else SMOOTHED_MODIFICATION_NOTICE
+        (partial / NOTICE_FILE).write_text(notice + template.format(
+            name=target.name, source=source.name, scheme=written.upper(), alpha=smoothing_alpha), encoding=ENCODING)
     if prequantized.scheme(partial) != written:
         raise ValueError(f"{partial} does not read back as {written}")
     partial.rename(target)

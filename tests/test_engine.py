@@ -25,7 +25,7 @@ def gemma_backbone(monkeypatch):
 
 def decider():
     return types.SimpleNamespace(config=types.SimpleNamespace(template="karpo-blocks-v1", attention="bidirectional"),
-                                 max_length=32768, model="packed",
+                                 max_length=32768, model="packed", quantization=None,
                                  encoder=types.SimpleNamespace(processor=types.SimpleNamespace(vision=None)))
 
 

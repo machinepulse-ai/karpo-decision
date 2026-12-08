@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from . import checkpoint as checkpoints
+from . import prequantized
 from .answers import answer
 from .encoding import Encoded, Encoder
 from .model.packed import pack
@@ -41,6 +42,10 @@ class Decider:
         self.config = ckpt.config
         self.encoder = Encoder(ckpt.processor, ckpt.config.codes, template(ckpt.config.template), ckpt.config.marker)
         self.model = ckpt.family.Packed(ckpt.backbone, ckpt.config.attention).eval()
+        #: ``prequantized.FP8`` or ``NVFP4``: a pre-quantized checkpoint, activations quantized in the fused ops.
+        self.quantization = ckpt.quantization
+        if self.quantization:
+            prequantized.attach(self.model, self.quantization)
         self.readout = ckpt.readout.eval()
         self.backend = BACKEND_TORCH
         self.device = next(ckpt.backbone.parameters()).device
@@ -65,6 +70,9 @@ class Decider:
         except ImportError as error:
             raise ImportError(f"backend={BACKEND_MLX!r} requires MLX on Apple Silicon; install with: "
                               f"pip install '{MLX_INSTALL_EXTRA}'") from error
+        if prequantized.checkpoint_scheme(directory):
+            raise ValueError(f"backend={BACKEND_MLX!r} reads bf16 checkpoints; pre-quantized ones run with "
+                             f"backend={BACKEND_TORCH!r}")
         from .backends import mlx as mlx_backend
 
         return mlx_backend.load(directory, quantize_bits=quantize_bits, group_size=group_size, **kwargs)

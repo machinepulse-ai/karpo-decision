@@ -13,7 +13,8 @@ for single-question text-only requests, not with the ``blackwell`` extra's kerne
 GPUs, bidirectional checkpoints and a ``max_length`` within the checkpoint's limit, 131,072 for the 31B, only;
 ``families.gemma.triton_attention``; answers move by bf16 noise); ``image_root`` (default none: the directory the
 kit's image references are relative to, read with the kit's loader and its pixel cap). A path the checkpoint's
-backbone does not run is refused before loading (``serve.paths``).
+backbone does not run is refused before loading (``serve.paths``). A pre-quantized checkpoint (``prequantized``: FP8
+or NVFP4 decoder projections) is read as such without an option, and ``fp8`` is refused for it.
 
 A request outside the contract, with an image that cannot be read or that breaks a rule of placed images
 (``assets.py``), or with a question that does not fit ``max_length`` tokens with its state and images is
@@ -38,6 +39,7 @@ from ..encoding import ImageError, LengthError, PlacementError, TextOnlyError
 from ..families.gemma import vision
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
+from ..prequantized import BF16, kernels
 from ..protocol import RequestError
 from ..views import VIEWS, joined, views
 from . import graphs, qwen_fp8, qwen_graphs
@@ -78,7 +80,7 @@ class DecisionIndexEngine(Engine):
                 (qwen_fp8.quantize if qwen else quantize)(decider.model)
             if triton_attention:
                 enable_attention(decider.model, decider.max_length)
-            if fp8 and not qwen:
+            if (fp8 or decider.quantization) and not qwen:
                 decider.decide(gemma_graphs.WARMUP_REQUEST)  # the fused kernels compile on it with or without graphs
             captured = graphs and (qwen_graphs.fast if qwen else gemma_graphs.fast)(decider)
         else:
@@ -93,8 +95,11 @@ class DecisionIndexEngine(Engine):
         self.view = view
         self.image_root = image_root
         self.vision = getattr(decider.encoder.processor, "vision", None)
-        self.path = path_name(fp8, bool(captured))
-        self.kernels = ["triton-attention"] if triton_attention else []
+        quantization = getattr(decider, "quantization", None)
+        self.path = path_name(fp8, bool(captured), quantization)
+        self.weights = quantization or BF16
+        self.kernels = (["triton-attention"] if triton_attention else []) + (kernels(decider.ckpt.backbone)
+                                                                             if quantization else [])
         images = None
         if self.vision:
             processor, reader = (("unified image processor", "image embedder") if self.vision.unified
@@ -103,8 +108,8 @@ class DecisionIndexEngine(Engine):
                       f"kit's pixel cap; the backbone's {reader}; the soft tokens in the shared block, each image "
                       "whole in the sliding layers")
         self.provenance = {"kind": "decision-checkpoint", "checkpoint": checkpoint, "path": self.path, "view": view,
-                           "template": decider.config.template, "attention": decider.config.attention,
-                           "kernels": self.kernels, "images": images}
+                           "weights": self.weights, "template": decider.config.template,
+                           "attention": decider.config.attention, "kernels": self.kernels, "images": images}
         #: Milliseconds the last request spent in encoding (template, tokenizer, plan).
         self.last_encode_ms = 0.0
 
@@ -137,8 +142,8 @@ class DecisionIndexEngine(Engine):
             return {"backend": BACKEND_MLX, "path": self.path, "kernels": self.kernels, "view": self.view,
                     "max_length": self.decider.max_length,
                     **{name: version(name) for name in ("mlx", "torch", "transformers")}}
-        return {"gpu": torch.cuda.get_device_name(), "path": self.path, "kernels": self.kernels, "view": self.view,
-                "max_length": self.decider.max_length,
+        return {"gpu": torch.cuda.get_device_name(), "path": self.path, "weights": self.weights,
+                "kernels": self.kernels, "view": self.view, "max_length": self.decider.max_length,
                 **{name: version(name) for name in ("torch", "transformers")}}
 
     def synchronize(self) -> None:

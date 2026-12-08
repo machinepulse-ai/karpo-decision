@@ -42,7 +42,8 @@ class Decider:
         self.config = ckpt.config
         self.encoder = Encoder(ckpt.processor, ckpt.config.codes, template(ckpt.config.template), ckpt.config.marker)
         self.model = ckpt.family.Packed(ckpt.backbone, ckpt.config.attention).eval()
-        #: ``prequantized.FP8`` or ``NVFP4``: a pre-quantized checkpoint, activations quantized in the fused ops.
+        #: ``prequantized.FP8``, ``NVFP4`` or ``MIXED``: a pre-quantized checkpoint, activations quantized in the fused
+        #: ops.
         self.quantization = ckpt.quantization
         if self.quantization:
             prequantized.attach(self.model, self.quantization)

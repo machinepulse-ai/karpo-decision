@@ -100,12 +100,16 @@ def quantize(x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.
     return _quantize(x.reshape(-1, x.shape[-1]), scale)
 
 
+def decode(codes: torch.Tensor) -> torch.Tensor:
+    """The e2m1 values (float32) of 4-bit codes, one per element."""
+    magnitude = _magnitudes(codes.device)[(codes & (SIGN - 1)).long()]
+    return torch.where(codes >= SIGN, -magnitude, magnitude)
+
+
 def values(packed: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """(N, K) code * group scale of packed codes (N, K / 2) and their scales (N, K / 16), without the per-tensor
     scale: exact in bf16 (at most 6 significant bits)."""
-    codes = torch.stack((packed & NIBBLE_MASK, packed >> NIBBLE_BITS), dim=-1).reshape(packed.shape[0], -1)
-    magnitude = _magnitudes(codes.device)[(codes & (SIGN - 1)).long()]
-    signed = torch.where(codes >= SIGN, -magnitude, magnitude)
+    signed = decode(torch.stack((packed & NIBBLE_MASK, packed >> NIBBLE_BITS), dim=-1).reshape(packed.shape[0], -1))
     rows, width = signed.shape
     grouped = signed.reshape(rows, width // GROUP, GROUP) * scales.float()[..., None]
     return grouped.reshape(rows, width).to(dtype)

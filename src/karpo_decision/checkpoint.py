@@ -2,7 +2,7 @@
 the processor files, and the backbone's weights (or, for an untrained initialization, the config's ``backbone``
 path to them). The backbone's ``config.json`` picks its model family (``families``), which loads the processor and
 the backbone and gives the packed forward pass; a ``quantization_config`` in it marks a pre-quantized Gemma 4
-checkpoint, whose backbone loads through ``prequantized`` with its decoder projections in FP8 or NVFP4.
+checkpoint, whose backbone loads through ``prequantized`` with its decoder projections in FP8, NVFP4 or a mix.
 
 ``initialize`` starts a model from a base checkpoint of any family: its answer codes from the tokenizer, its readout
 rows from the base language-model head's rows of those code tokens (the input embeddings when they are tied), causal
@@ -47,7 +47,7 @@ class Checkpoint:
     readout: Readout
     directory: Path
     family: ModuleType
-    #: ``prequantized.FP8`` or ``prequantized.NVFP4`` when the checkpoint stores its decoder projections quantized.
+    #: ``prequantized.FP8``, ``NVFP4`` or ``MIXED`` when the checkpoint stores its decoder projections quantized.
     quantization: str | None = None
 
 

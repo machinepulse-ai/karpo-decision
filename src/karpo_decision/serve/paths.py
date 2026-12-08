@@ -1,8 +1,8 @@
 """The opt-in serving paths each backbone ``model_type`` runs: ``fp8`` (``serve.fp8``, ``serve.qwen_fp8``), ``graphs``
 (CUDA graphs, with or without ``fp8``: ``serve.graphs``, ``serve.qwen_graphs``) and ``triton_attention``
 (``families.gemma.triton_attention``). Read from the checkpoint's files, before any weights load. A pre-quantized
-checkpoint (``prequantized``) runs its own FP8 or NVFP4 projections: ``fp8`` is refused for it, and so is the MLX
-backend."""
+checkpoint (``prequantized``) runs its own FP8, NVFP4 or mixed projections: ``fp8`` is refused for it, and so is the
+MLX backend."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ from pathlib import Path
 
 from ..config import DecisionConfig
 from ..families import model_type
-from ..prequantized import NVFP4, checkpoint_scheme
+from ..prequantized import MIXED, NVFP4, checkpoint_scheme
 
 #: The names of the opt-in paths, also the engine's options.
 FP8, GRAPHS, TRITON_ATTENTION = "fp8", "graphs", "triton_attention"
 #: The names of the paths a server runs, by FP8 and graphs.
 PLAIN_PATH, GRAPHS_PATH, FP8_PATH, FP8_GRAPHS_PATH = "plain", "graphs", "fp8", "fp8-graphs"
 NVFP4_PATH, NVFP4_GRAPHS_PATH = "nvfp4", "nvfp4-graphs"
+MIXED_PATH, MIXED_GRAPHS_PATH = "nvfp4-fp8", "nvfp4-fp8-graphs"
 #: Supported inference backends.
 BACKEND_TORCH = "torch"
 BACKEND_MLX = "mlx"
@@ -70,6 +71,8 @@ def path_name(fp8: bool, captured: bool, quantization: str | None = None) -> str
     checkpoint's), ``quantization`` for a pre-quantized checkpoint's scheme, ``captured`` for CUDA graphs."""
     if quantization == NVFP4:
         return NVFP4_GRAPHS_PATH if captured else NVFP4_PATH
+    if quantization == MIXED:
+        return MIXED_GRAPHS_PATH if captured else MIXED_PATH
     if fp8 or quantization:
         return FP8_GRAPHS_PATH if captured else FP8_PATH
     return GRAPHS_PATH if captured else PLAIN_PATH

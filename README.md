@@ -202,10 +202,23 @@ torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkp
   `benchmarks/sensitivity.py` measures how far each unit alone in NVFP4 moves the answers on training requests and
   picks the units to keep in FP8 within a memory budget.
 
-Measured on one RTX PRO 6000 Blackwell (96 GB) against the bf16 checkpoint, over 1,850 Decision Index 0.3 requests (an
-equal sample of every benchmark): FP8 kept every field's top answer in 98.2% of the requests (0.22% of the fields
-changed), NVFP4 in 94.7% (0.71%). Packed passes over those requests ran at 6,486 tokens/s in FP8 and 8,711 in NVFP4.
-The server, over 800 of them on its plain path (latency with one client, throughput with eight):
+Measured on one RTX PRO 6000 Blackwell (96 GB) on the full Decision Index 0.3 public suite (140,178 scored requests),
+paired with the published bf16 run (95% intervals, case groups resampled within each benchmark); NVFP4 made with
+`--smooth 0.5`:
+
+| Checkpoint | Public index | Knowledge & Reasoning | Requests with every top answer unchanged | Fields changed |
+|---|---|---|---|---|
+| bf16 | 75.05 | 65.46 | | |
+| FP8 | 75.12 (+0.07, −0.05 to +0.21) | 65.74 (+0.28) | 97.87% | 0.99% |
+| NVFP4 | 74.66 (−0.39, −0.63 to −0.13) | 64.55 (−0.91) | 95.38% | 2.17% |
+
+FP8 scores as bf16 does. NVFP4 is below both: −0.46 on the public index and −1.19 on Knowledge & Reasoning against FP8.
+Without `--smooth` (round to nearest only), NVFP4 kept every top answer in 94.7% of the requests of a 1,850-request
+sample of the suite, against 95.2% with it. Packed passes over that sample ran 1.35 times as fast in NVFP4 as in FP8.
+NVFP4 answers also depend on the fused-kernel configurations `torch.compile` picks by timing on each machine: two
+machines with the same GPU answered about 4% of the requests differently until they shared the compiler cache
+(`/tmp/torchinductor_<user>`), and then answered bit for bit alike. The server, over 800 requests on its plain path
+(latency with one client, throughput with eight):
 
 | Checkpoint | On disk | Latency (median / mean) | Throughput |
 |---|---|---|---|

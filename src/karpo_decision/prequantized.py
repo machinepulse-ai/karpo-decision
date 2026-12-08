@@ -57,9 +57,13 @@ ARGUMENTS = {
             {"num_bits": 4, "type": "float", "strategy": "tensor_group", "group_size": 16, "symmetric": True,
              "dynamic": "local"}),
 }
+#: The suffixes, after a projection module's name, of the tensors it is stored as (compressed-tensors' names): an FP8
+#: weight and its row scales; NVFP4 packed codes, their group scales and the per-tensor weight and input scales.
+WEIGHT, WEIGHT_SCALE, WEIGHT_PACKED = "weight", "weight_scale", "weight_packed"
+WEIGHT_GLOBAL_SCALE, INPUT_GLOBAL_SCALE = "weight_global_scale", "input_global_scale"
 #: The tensors each scheme stores per projection, by suffix after the module's name.
-TENSORS = {FP8: ("weight", "weight_scale"),
-           NVFP4: ("weight_packed", "weight_scale", "weight_global_scale", "input_global_scale")}
+TENSORS = {FP8: (WEIGHT, WEIGHT_SCALE),
+           NVFP4: (WEIGHT_PACKED, WEIGHT_SCALE, WEIGHT_GLOBAL_SCALE, INPUT_GLOBAL_SCALE)}
 #: The projections that are quantized: every linear projection of every text decoder layer.
 PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 PROJECTION = re.compile(r"^(?:model\.)?language_model\.layers\.\d+\.(?:self_attn|mlp)\.(?:"
@@ -159,11 +163,11 @@ def _module(scheme_name: str, parts: dict[str, torch.Tensor], fp4_gemm: bool) ->
     if scheme_name == FP8:
         from .serve.fp8 import Fp8Linear
 
-        return Fp8Linear.stored(parts["weight"], parts["weight_scale"])
+        return Fp8Linear.stored(parts[WEIGHT], parts[WEIGHT_SCALE])
     from .serve.nvfp4 import Nvfp4Linear
 
-    return Nvfp4Linear(parts["weight_packed"], parts["weight_scale"], parts["weight_global_scale"],
-                       parts["input_global_scale"], fp4_gemm)
+    return Nvfp4Linear(parts[WEIGHT_PACKED], parts[WEIGHT_SCALE], parts[WEIGHT_GLOBAL_SCALE],
+                       parts[INPUT_GLOBAL_SCALE], fp4_gemm)
 
 
 def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, device: torch.device) -> Any:

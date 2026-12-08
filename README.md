@@ -18,6 +18,8 @@ Models:
 | Model | Backbone | Reads |
 |---|---|---|
 | [karpo-decision-31B](https://huggingface.co/MachinePulseAI/karpo-decision-31B) | Gemma 4 31B | text, images |
+| [karpo-decision-31B-FP8](https://huggingface.co/MachinePulseAI/karpo-decision-31B-FP8) | Gemma 4 31B, FP8 | text, images |
+| [karpo-decision-31B-NVFP4](https://huggingface.co/MachinePulseAI/karpo-decision-31B-NVFP4) | Gemma 4 31B, NVFP4 | text, images |
 | [karpo-decision-12B](https://huggingface.co/MachinePulseAI/karpo-decision-12B) | Gemma 4 12B | text, images |
 | [karpo-decision-9B](https://huggingface.co/MachinePulseAI/karpo-decision-9B) | Qwen3.5 9B | text, images |
 | [karpo-decision-4B](https://huggingface.co/MachinePulseAI/karpo-decision-4B) | Qwen3.5 4B | text, images |
@@ -201,6 +203,10 @@ torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkp
   same way). `--statistics FILE` keeps what calibration measured, so later copies skip the bf16 passes.
   `benchmarks/sensitivity.py` measures how far each unit alone in NVFP4 moves the answers on training requests and
   picks the units to keep in FP8 within a memory budget.
+
+The 31B copies below are published as
+[karpo-decision-31B-FP8](https://huggingface.co/MachinePulseAI/karpo-decision-31B-FP8) and
+[karpo-decision-31B-NVFP4](https://huggingface.co/MachinePulseAI/karpo-decision-31B-NVFP4).
 
 Measured on one RTX PRO 6000 Blackwell (96 GB) on the full Decision Index 0.3 public suite (140,178 scored requests),
 paired with the published bf16 run (95% intervals, case groups resampled within each benchmark); NVFP4 made with

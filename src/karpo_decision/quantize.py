@@ -344,11 +344,12 @@ def quantized_tensors(module: str, weight: torch.Tensor, scheme: str, weight_sca
     """The tensors a projection is stored as (compressed-tensors' names), on CPU."""
     if scheme == prequantized.FP8:
         values, scale = fp8._to_e4m3(weight)
-        tensors = {"weight": values, "weight_scale": scale}
+        tensors = {prequantized.WEIGHT: values, prequantized.WEIGHT_SCALE: scale}
     else:
         packed, scales = (quantize_mse if weight_mode == MSE else nvfp4._quantize)(weight, weight_scales[module])
-        tensors = {"weight_packed": packed, "weight_scale": scales, "weight_global_scale": weight_scales[module],
-                   "input_global_scale": input_scales[module]}
+        tensors = {prequantized.WEIGHT_PACKED: packed, prequantized.WEIGHT_SCALE: scales,
+                   prequantized.WEIGHT_GLOBAL_SCALE: weight_scales[module],
+                   prequantized.INPUT_GLOBAL_SCALE: input_scales[module]}
     return {f"{module}.{suffix}": tensor.contiguous().cpu() for suffix, tensor in tensors.items()}
 
 

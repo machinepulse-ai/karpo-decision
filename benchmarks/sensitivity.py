@@ -138,8 +138,8 @@ def swap_in_nvfp4(backbone: torch.nn.Module, members: list[str], recipe: dict[st
         parent, _, child = module.rpartition(".")
         kept[module] = linear
         setattr(backbone.get_submodule(parent), child, nvfp4.Nvfp4Linear(
-            parts["weight_packed"], parts["weight_scale"], parts["weight_global_scale"], parts["input_global_scale"],
-            recipe["fp4_gemm"]))
+            parts[prequantized.WEIGHT_PACKED], parts[prequantized.WEIGHT_SCALE],
+            parts[prequantized.WEIGHT_GLOBAL_SCALE], parts[prequantized.INPUT_GLOBAL_SCALE], recipe["fp4_gemm"]))
     norms: dict[str, torch.Tensor] = {}
     for module in members:
         parsed = quantize.LAYER.match(module)

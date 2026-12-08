@@ -6,11 +6,14 @@ which ``scheme`` reads before any weight loads:
 - ``fp8``: ``float-quantized``, e4m3 weights with one float32 scale per output feature, activations scaled per row as
   they arrive (``serve.fp8``, the projections ``--fp8`` makes at load);
 - ``nvfp4``: ``nvfp4-pack-quantized``, FP4 weights and activations in groups of 16 with e4m3 group scales and float32
-  per-tensor scales, the activations' calibrated (``serve.nvfp4``).
+  per-tensor scales, the activations' calibrated (``serve.nvfp4``);
+- ``nvfp4-fp8``: ``mixed-precision``, one group of each, whose targets name whole units (a layer's attention or MLP
+  projections) by regular expression (``serve.mixed``).
 
 ``load_backbone`` builds the backbone with its parameters on the meta device (no memory) and its buffers as
 Transformers makes them, then reads the checkpoint's tensors one at a time straight onto the device: the projections
-into ``Fp8Linear`` or ``Nvfp4Linear`` modules, every other tensor into its parameter or buffer, in ``dtype``. The
+into ``Fp8Linear`` or ``Nvfp4Linear`` modules (by their config group), every other tensor into its parameter or
+buffer, in ``dtype``. The
 bf16 projections never exist, so the backbone takes about its quantized size in memory from the start.
 """
 
@@ -19,7 +22,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,10 @@ from .families import gemma
 QUANT_METHOD = "compressed-tensors"
 FP8, NVFP4 = "fp8", "nvfp4"
 SCHEMES = (FP8, NVFP4)
+#: NVFP4 projections with some units (a layer's attention or MLP projections) kept in FP8: two config groups, under
+#: compressed-tensors' mixed-precision format.
+MIXED, MIXED_FORMAT = "nvfp4-fp8", "mixed-precision"
+REGEX_PREFIX = "re:"
 #: What a checkpoint without a scheme stores (``weights`` in a server's health and an engine's provenance).
 BF16 = "bf16"
 #: compressed-tensors' state of a checkpoint whose tensors are stored quantized, and the observer of its scales.
@@ -71,24 +78,46 @@ PROJECTION = re.compile(r"^(?:model\.)?language_model\.layers\.\d+\.(?:self_attn
 #: ``quantization_config.config_groups`` targets: the projections' module names, as regular expressions.
 TARGETS = [r"re:.*language_model\.layers\.\d+\.self_attn\.(q|k|v|o)_proj$",
            r"re:.*language_model\.layers\.\d+\.mlp\.(gate|up|down)_proj$"]
+#: A unit of a layer (its attention or MLP projections) and the projections' pattern in a unit's target.
+UNIT = re.compile(r"^(?:model\.)?language_model\.layers\.(?P<index>\d+)\.(?P<block>self_attn|mlp)\.\w+$")
+UNIT_PROJECTIONS = {"self_attn": "(q|k|v|o)_proj", "mlp": "(gate|up|down)_proj"}
 WEIGHTS_INDEX = "model.safetensors.index.json"
 SINGLE_FILE = "model.safetensors"
 
 
-def config_of(scheme: str) -> dict[str, Any]:
-    """The ``quantization_config`` of a checkpoint quantized with ``scheme``."""
+def _group(scheme: str, targets: list[str]) -> dict[str, Any]:
     weights, inputs = ARGUMENTS[scheme]
     args = {"actorder": None, "block_structure": None, "group_size": None, "observer": OBSERVER,
             "observer_kwargs": {}}
+    return {"targets": targets, "format": FORMATS[scheme], "weights": {**args, **weights},
+            "input_activations": {**args, **inputs, "observer": None if inputs["dynamic"] is True else OBSERVER},
+            "output_activations": None}
+
+
+def targets_of(modules: Iterable[str]) -> list[str]:
+    """Regular-expression targets naming exactly the projections of ``modules``, whole units (a layer's attention or
+    MLP projections) at a time."""
+    layers: dict[str, set[str]] = {}
+    for module in modules:
+        parsed = UNIT.match(module)
+        layers.setdefault(parsed["block"], set()).add(parsed["index"])
+    return [f"{REGEX_PREFIX}.*language_model\\.layers\\.({'|'.join(sorted(layers[block], key=int))})\\.{block}"
+            f"\\.{UNIT_PROJECTIONS[block]}$" for block in sorted(layers)]
+
+
+def config_of(scheme: str, fp8_modules: Iterable[str] = (), nvfp4_modules: Iterable[str] = ()) -> dict[str, Any]:
+    """The ``quantization_config`` of a checkpoint quantized with ``scheme``; for ``MIXED``, the projections of each
+    group."""
+    if scheme == MIXED:
+        groups = {"group_0": _group(FP8, targets_of(fp8_modules)), "group_1": _group(NVFP4, targets_of(nvfp4_modules))}
+        format_ = MIXED_FORMAT
+    else:
+        groups, format_ = {"group_0": _group(scheme, TARGETS)}, FORMATS[scheme]
     return {
         "quant_method": QUANT_METHOD,
-        "format": FORMATS[scheme],
+        "format": format_,
         "quantization_status": STATUS,
-        "config_groups": {"group_0": {"targets": TARGETS, "format": FORMATS[scheme],
-                                      "weights": {**args, **weights},
-                                      "input_activations": {**args, **inputs, "observer": None
-                                                            if inputs["dynamic"] is True else OBSERVER},
-                                      "output_activations": None}},
+        "config_groups": groups,
         "ignore": [],
         "kv_cache_scheme": None,
         "sparsity_config": {},
@@ -108,22 +137,52 @@ def scheme(weights: str | Path) -> str | None:
         raise ValueError(f"quantization_config: quant_method {quantization.get('quant_method')!r} is not supported; "
                          f"pre-quantized checkpoints are {QUANT_METHOD} FP8 or NVFP4")
     groups = list((quantization.get("config_groups") or {}).values())
-    found = next((name for name, fmt in FORMATS.items() if quantization.get("format") == fmt), None)
-    if found is None or len(groups) != 1 or groups[0].get("format", FORMATS[found]) != FORMATS[found]:
-        raise ValueError(f"quantization_config: format {quantization.get('format')!r} with {len(groups)} config "
-                         f"groups is not supported; expected one group of {' or '.join(FORMATS.values())}")
-    weights_args, input_args = ARGUMENTS[found]
-    for kind, expected in (("weights", weights_args), ("input_activations", input_args)):
-        given = groups[0].get(kind) or {}
-        wrong = {key: given.get(key) for key, value in expected.items() if given.get(key) != value}
-        if wrong:
-            raise ValueError(f"quantization_config: {FORMATS[found]} {kind} {wrong} differ from {expected}")
+    if quantization.get("format") == MIXED_FORMAT:
+        formats = [next((n for n, f in FORMATS.items() if g.get("format") == f), None) for g in groups]
+        if sorted(formats, key=str) != sorted(SCHEMES):
+            raise ValueError(f"quantization_config: {MIXED_FORMAT} with groups {formats} is not supported; expected "
+                             f"one {FORMATS[FP8]} group and one {FORMATS[NVFP4]} group")
+        found = MIXED
+    else:
+        single = next((name for name, fmt in FORMATS.items() if quantization.get("format") == fmt), None)
+        if single is None or len(groups) != 1 or groups[0].get("format", FORMATS[single]) != FORMATS[single]:
+            raise ValueError(f"quantization_config: format {quantization.get('format')!r} with {len(groups)} config "
+                             f"groups is not supported; expected one group of {' or '.join(FORMATS.values())}")
+        formats, found = [single], single
+    for group, group_scheme in zip(groups, formats, strict=True):
+        weights_args, input_args = ARGUMENTS[group_scheme]
+        for kind, expected in (("weights", weights_args), ("input_activations", input_args)):
+            given = group.get(kind) or {}
+            wrong = {key: given.get(key) for key, value in expected.items() if given.get(key) != value}
+            if wrong:
+                raise ValueError(f"quantization_config: {FORMATS[group_scheme]} {kind} {wrong} differ from {expected}")
+        if group.get("output_activations"):
+            raise ValueError("quantization_config: output_activations are not supported")
     for key in ("kv_cache_scheme", "sparsity_config", "transform_config"):
         if quantization.get(key):
             raise ValueError(f"quantization_config: {key} is not supported")
-    if groups[0].get("output_activations"):
-        raise ValueError("quantization_config: output_activations are not supported")
     return found
+
+
+def module_schemes(weights: str | Path, found: str) -> Callable[[str], str]:
+    """The scheme of each projection module of a checkpoint whose scheme is ``found``: that scheme, or for ``MIXED``
+    the scheme of the config group whose targets name the module (ValueError for a module not in exactly one)."""
+    if found != MIXED:
+        return lambda module: found
+    quantization = json.loads((Path(weights) / HF_CONFIG_FILE).read_text())["quantization_config"]
+    matchers = []
+    for group in quantization["config_groups"].values():
+        group_scheme = next(n for n, f in FORMATS.items() if group["format"] == f)
+        for target in group["targets"]:
+            matchers.append((re.compile(target.removeprefix(REGEX_PREFIX)), group_scheme))
+
+    def of(module: str) -> str:
+        found_schemes = {s for pattern, s in matchers if pattern.match(module)}
+        if len(found_schemes) != 1:
+            raise ValueError(f"{module}: in {len(found_schemes)} config groups")
+        return found_schemes.pop()
+
+    return of
 
 
 def weight_files(weights: Path) -> list[Path]:
@@ -176,17 +235,18 @@ def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, dev
     family = families.of(weights)
     if family is not gemma:
         raise ValueError(f"pre-quantized checkpoints are Gemma 4 checkpoints, not {families.model_type(weights)}")
-    if scheme_name == FP8:
+    if scheme_name in (FP8, MIXED):
         from .serve.fp8 import FP8_MIN_CAPABILITY
 
         if device.type != CUDA or torch.cuda.get_device_capability(device) < FP8_MIN_CAPABILITY:
-            raise ValueError("an FP8 checkpoint needs a CUDA GPU with FP8 tensor cores (compute capability "
-                             f"{'.'.join(map(str, FP8_MIN_CAPABILITY))} or later)")
+            raise ValueError(f"an {scheme_name.upper()} checkpoint needs a CUDA GPU with FP8 tensor cores (compute "
+                             f"capability {'.'.join(map(str, FP8_MIN_CAPABILITY))} or later)")
     fp4_gemm = False
-    if scheme_name == NVFP4:
+    if scheme_name in (NVFP4, MIXED):
         from .serve.nvfp4 import native
 
         fp4_gemm = native(device)
+    scheme_of = module_schemes(weights, scheme_name)
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(str(weights))
@@ -197,20 +257,20 @@ def load_backbone(weights: str | Path, scheme_name: str, dtype: torch.dtype, dev
     projections = {name for name, module in backbone.named_modules() if PROJECTION.match(name)}
     if not projections or any(not isinstance(backbone.get_submodule(name), torch.nn.Linear) for name in projections):
         raise ValueError("the backbone's decoder projections are not linear layers")
-    expected = TENSORS[scheme_name]
+    expected = {name: TENSORS[scheme_of(name)] for name in projections}
     pending: dict[str, dict[str, torch.Tensor]] = {}
     loaded: set[str] = set()
     for name, tensor in _tensors(weight_files(weights), device):
         name = name.removeprefix(GENERATION_PREFIX)
         owner, _, suffix = name.rpartition(".")
         if owner in projections:
-            if suffix not in expected:
-                raise ValueError(f"{name}: a {scheme_name} projection holds {', '.join(expected)}")
+            if suffix not in expected[owner]:
+                raise ValueError(f"{name}: a {scheme_of(owner)} projection holds {', '.join(expected[owner])}")
             parts = pending.setdefault(owner, {})
             parts[suffix] = tensor
-            if len(parts) == len(expected):
+            if len(parts) == len(expected[owner]):
                 linear = backbone.get_submodule(owner)
-                module = _module(scheme_name, pending.pop(owner), fp4_gemm)
+                module = _module(scheme_of(owner), pending.pop(owner), fp4_gemm)
                 if (module.in_features, module.out_features) != (linear.in_features, linear.out_features):
                     raise ValueError(f"{owner}: stored as {module.in_features} -> {module.out_features}, the backbone "
                                      f"has {linear.in_features} -> {linear.out_features}")
@@ -253,10 +313,14 @@ def attach(model: Any, scheme_name: str) -> None:
         from .serve import fp8
 
         fp8.attach(model)
-    else:
+    elif scheme_name == NVFP4:
         from .serve import nvfp4
 
         nvfp4.attach(model)
+    else:
+        from .serve import mixed
+
+        mixed.attach(model)
 
 
 def kernels(backbone: torch.nn.Module) -> list[str]:

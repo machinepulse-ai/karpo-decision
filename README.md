@@ -193,11 +193,32 @@ torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkp
   those last-bit differences into different codes: on 300 Decision Index requests on one Blackwell GPU, 98.2% of the
   fields kept the FP4 GEMM's top answer (96.3% of the requests every field), and the emulation took about 17 times as
   long.
+- NVFP4 options, all off by default: `--weight-scales mse` (each group's e4m3 scale searched for the least squared
+  error), `--clip P` (activation scales at the P-th percentile of the inputs' 16-value group maxima), `--smooth ALPHA`
+  (SmoothQuant: per-channel factors folded into the norms before q/k/v and gate/up and into up_proj's rows, so the
+  bf16 function is unchanged) and `--fp8-units 12.attn,30.mlp` (those units, a layer's attention or MLP projections,
+  kept in FP8 as `fp8` stores them; the copy is compressed-tensors `mixed-precision`, one group of each, and loads the
+  same way). `--statistics FILE` keeps what calibration measured, so later copies skip the bf16 passes.
+  `benchmarks/sensitivity.py` measures how far each unit alone in NVFP4 moves the answers on training requests and
+  picks the units to keep in FP8 within a memory budget.
 
-Measured on one RTX PRO 6000 Blackwell (96 GB) against the bf16 checkpoint, over 1,850 Decision Index 0.3 requests (an
-equal sample of every benchmark): FP8 kept every field's top answer in 98.2% of the requests (0.22% of the fields
-changed), NVFP4 in 94.7% (0.71%). Packed passes over those requests ran at 6,486 tokens/s in FP8 and 8,711 in NVFP4.
-The server, over 800 of them on its plain path (latency with one client, throughput with eight):
+Measured on one RTX PRO 6000 Blackwell (96 GB) on the full Decision Index 0.3 public suite (140,178 scored requests),
+paired with the published bf16 run (95% intervals, case groups resampled within each benchmark); NVFP4 made with
+`--smooth 0.5`:
+
+| Checkpoint | Public index | Knowledge & Reasoning | Requests with every top answer unchanged | Fields changed |
+|---|---|---|---|---|
+| bf16 | 75.05 | 65.46 | | |
+| FP8 | 75.12 (+0.07, −0.05 to +0.21) | 65.74 (+0.28) | 97.87% | 0.99% |
+| NVFP4 | 74.66 (−0.39, −0.63 to −0.13) | 64.55 (−0.91) | 95.38% | 2.17% |
+
+FP8 scores as bf16 does. NVFP4 is below both: −0.46 on the public index and −1.19 on Knowledge & Reasoning against FP8.
+Without `--smooth` (round to nearest only), NVFP4 kept every top answer in 94.7% of the requests of a 1,850-request
+sample of the suite, against 95.2% with it. Packed passes over that sample ran 1.35 times as fast in NVFP4 as in FP8.
+NVFP4 answers also depend on the fused-kernel configurations `torch.compile` picks by timing on each machine: two
+machines with the same GPU answered about 4% of the requests differently until they shared the compiler cache
+(`/tmp/torchinductor_<user>`), and then answered bit for bit alike. The server, over 800 requests on its plain path
+(latency with one client, throughput with eight):
 
 | Checkpoint | On disk | Latency (median / mean) | Throughput |
 |---|---|---|---|
@@ -211,8 +232,9 @@ card both the longest sequence and the tokens per pass have to stay under that (
 `token_budget`).
 
 `--fp8` is refused for a pre-quantized checkpoint, and so is `backend="mlx"`; `--graphs` and `--triton-attention` run
-on top of either scheme. `GET /healthz` gives the path (`fp8`, `nvfp4`, with `-graphs` when captured), the stored
-`weights` (`bf16`, `fp8` or `nvfp4`) and, for NVFP4, the GEMM in `kernels` (`fp4-gemm` or `fp4-emulated`).
+on top of either scheme. `GET /healthz` gives the path (`fp8`, `nvfp4`, `nvfp4-fp8`, with `-graphs` when captured),
+the stored `weights` (`bf16`, `fp8`, `nvfp4` or `nvfp4-fp8`) and, for NVFP4, the GEMM in `kernels` (`fp4-gemm` or
+`fp4-emulated`).
 
 ## TypeSafe System One compatibility
 
@@ -259,15 +281,16 @@ src/karpo_decision/
   templates.py blocks.py   how a request becomes text: one sequence (Qwen) or a shared block and branches (Gemma)
   encoding.py              tokens, segments and plans of a request
   checkpoint.py            a decision checkpoint on disk: config, processor, backbone, readout
-  prequantized.py          checkpoints stored in FP8 or NVFP4: detection and loading
+  prequantized.py          checkpoints stored in FP8, NVFP4 or both: detection and loading
   quantize.py              writing an FP8 or NVFP4 copy of a checkpoint (calibration included)
   decider.py               answering: encode, pack, one forward pass per pack, read out
   views.py                 other readings of a request (single, reversed) and how their answers join
   model/ families/         the packed forward pass and the readout; the Gemma 4 and Qwen3.5 backbones (families/)
   backends/mlx/            native Apple Silicon MLX backend for Gemma 4 12B/31B (text + images, BF16 / 8-bit / 4-bit)
-  serve/                   the HTTP server and its request bodies, the Decision Index kit's engine, the FP8 and
-                           NVFP4 projections and the CUDA graphs
-benchmarks/                comparing Decision Index runs, serving latency and throughput, memory limits
+  serve/                   the HTTP server and its request bodies, the Decision Index kit's engine, the FP8,
+                           NVFP4 and mixed projections and the CUDA graphs
+benchmarks/                comparing Decision Index runs, serving latency and throughput, memory limits, NVFP4
+                           sensitivity
 ```
 
 ## Tests

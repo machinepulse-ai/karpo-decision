@@ -105,6 +105,18 @@ python -m karpo_decision.backends.mlx.convert path/to/karpo-decision-31B path/to
 Pre-quantized MLX directories are auto-detected by `Decider.from_pretrained(mlx_dir, backend="mlx")`. Serving over HTTP
 runs single-process with `python -m karpo_decision.serve.server --checkpoint <dir> --backend mlx [--quantize-bits 4]`.
 
+The Qwen3.5 checkpoints (`karpo-decision-0.8B` to `karpo-decision-9B`) run on Apple Silicon (MPS) and on the CPU with
+the default backend and no `qwen` extra:
+
+```python
+decider = Decider.from_pretrained(checkpoint_dir, device="mps")  # or device="cpu"
+```
+
+Off CUDA, `Decider` answers through the reference forward pass (`families/qwen/reference.py`): the unmodified
+Transformers backbone over one left-padded batch, the computation the packed CUDA pass reproduces, so it needs neither
+flash-linear-attention nor triton. It is slower than the packed pass and pre-quantized checkpoints are not supported
+there.
+
 ## Serving
 
 ```bash

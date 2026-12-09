@@ -13,13 +13,15 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
 
 from ...config import MIN_PIXELS
 from .packed import Packed
+from .reference import reference_hidden
 
 MODEL_TYPE = "qwen3_5"
 MARKER = "<|fim_suffix|>"
 TEMPLATES = ("karpo-joint-v1", "karpo-joint-preview-v1")
 EXTRA_HINT = "Qwen3.5 checkpoints need the qwen extra: pip install 'karpo-decision[qwen]'"
 
-__all__ = ["MARKER", "MODEL_TYPE", "TEMPLATES", "Packed", "load_backbone", "load_processor", "logit_cap"]
+__all__ = ["MARKER", "MODEL_TYPE", "TEMPLATES", "Packed", "load_backbone", "load_processor", "logit_cap",
+           "reference_hidden"]
 
 
 def load_processor(directory: str | Path, max_pixels: int) -> Any:

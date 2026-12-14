@@ -98,7 +98,7 @@ def test_engine_asks_require_for_every_opt_in_path(monkeypatch):
                         classmethod(lambda cls, directory, **_: pytest.fail("loaded")))
     with pytest.raises(ValueError, match="graphs is not supported"):
         engine.DecisionIndexEngine(checkpoint="ckpt", device="cpu", fp8=True, graphs=True)
-    assert asked == [{"fp8": True, "triton_attention": False, "graphs": True}]
+    assert asked == [{"fp8": True, "triton_attention": False, "graphs": True, "device": "cpu"}]
 
 
 def vision_decider(tokens=63, unified=False):

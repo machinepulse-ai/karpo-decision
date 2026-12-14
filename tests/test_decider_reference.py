@@ -1,23 +1,24 @@
 """``Decider`` off CUDA: a family with a reference forward pass (Qwen3.5) answers through it, never building the packed
 pass whose kernels need CUDA; a family without one keeps the packed pass.
 
-The tests with a backbone need KARPO_TOKENIZER pointing at a Qwen3.5 checkpoint directory, whose config is shrunk here.
+A tiny random Qwen3.5 backbone exercises both linear and full attention without a checkpoint.
 """
 
-import os
+import inspect
+import sys
 import types
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 
 from karpo_decision import decider as module
 from karpo_decision.encoding import Encoded
 from karpo_decision.model.readout import Readout
 
-PATH = os.environ.get("KARPO_TOKENIZER")
-needs_config = pytest.mark.skipif(not PATH, reason="set KARPO_TOKENIZER to a Qwen3.5 checkpoint directory")
 #: Plain-text token ids used for random sequences (well below the special tokens), and the pad id.
-TOKENS, PAD = (1000, 50_000), 0
+TOKENS, PAD = (1, 512), 0
 CODES = 8
 
 
@@ -96,17 +97,14 @@ def test_the_reference_pass_needs_a_pad_token(no_encoder):
 
 @pytest.fixture(scope="module")
 def tiny():
-    from transformers import AutoConfig
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
+    from transformers import Qwen3_5Config, Qwen3_5Model
 
-    config = AutoConfig.from_pretrained(PATH)
-    text = config.text_config
-    text.hidden_size, text.intermediate_size = 256, 512
-    text.num_attention_heads, text.num_key_value_heads = 2, 1
-    text.linear_num_key_heads, text.linear_num_value_heads = 2, 4
-    text.linear_key_head_dim = text.linear_value_head_dim = 64
-    text.num_hidden_layers, text.layer_types = 4, text.layer_types[:4]
-    config.vision_config.depth, config.vision_config.out_hidden_size = 1, text.hidden_size
+    config = Qwen3_5Config(
+        text_config=dict(vocab_size=TOKENS[1], hidden_size=128, intermediate_size=256, num_hidden_layers=4,
+                         num_attention_heads=2, num_key_value_heads=1, linear_num_key_heads=2,
+                         linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32),
+        vision_config=dict(depth=1, hidden_size=64, intermediate_size=128, num_heads=4, out_hidden_size=128),
+    )
     torch.manual_seed(0)
     return Qwen3_5Model(config).float().eval()
 
@@ -119,8 +117,28 @@ def sequence(length, questions, seed):
                    markers=markers)
 
 
-@needs_config
-def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_encoder):
+def install_fla(monkeypatch, kernel=None, *, package="fla"):
+    """Transformers chooses the kernel at import time. Repeat that choice with the test's FLA modules."""
+    from transformers.integrations import use_kernel_func_from_hub_with_fallback
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
+
+    for name in ("fla", "fla.ops.gated_delta_rule"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    if kernel is not None:
+        monkeypatch.setattr(sys.modules[package], "chunk_gated_delta_rule", kernel, raising=False)
+    dispatch = use_kernel_func_from_hub_with_fallback("chunk_gated_delta_rule", "fla")
+    native = inspect.unwrap(modeling.torch_chunk_gated_delta_rule)
+    monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", dispatch(native))
+
+
+@pytest.fixture
+def without_fla(monkeypatch):
+    # Only replace dispatch on installations that would send the numeric tests' CPU tensors to FLA.
+    if "fla" in sys.modules and Version(transformers.__version__) < Version("5.25.0"):
+        install_fla(monkeypatch)
+
+
+def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_encoder, without_fla):
     """Left padding never leaks into a sequence: a pack gives each sequence the logits it gets on its own."""
     from karpo_decision.families import qwen
 
@@ -136,13 +154,37 @@ def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_enco
             torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
 
 
-@needs_config
-def test_the_logits_are_the_reference_pass_read_out(tiny, no_encoder):
+@torch.inference_mode()
+def test_logits_follow_the_original_marker_order(tiny, no_encoder, without_fla):
     from karpo_decision.families import qwen
-    from karpo_decision.families.qwen.reference import reference_hidden
+    from karpo_decision.families.qwen.reference import bidirectional_masks
 
     d = module.Decider(checkpoint(qwen, tiny))
-    seqs = [sequence(30, 2, 3), sequence(12, 1, 4)]
-    flat = d.readout(reference_hidden(tiny, seqs, "bidirectional", PAD))
-    got = torch.cat([row[None] for logits in d.logits(seqs) for row in logits])
-    torch.testing.assert_close(got, flat[:, :3])
+    seqs = [sequence(30, 2, 3), sequence(12, 3, 4)]
+    expected = []
+    with bidirectional_masks(tiny.language_model):
+        for s in seqs:
+            hidden = tiny(input_ids=s.input_ids[None], use_cache=False).last_hidden_state
+            expected.append(d.readout(hidden[0, s.markers])[:, :3])
+    for rows, target in zip(d.logits(seqs), expected, strict=True):
+        torch.testing.assert_close(torch.stack(rows), target, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("package", ["fla", "fla.ops.gated_delta_rule"])
+def test_cpu_with_flash_linear_attention_installed(tiny, no_encoder, monkeypatch, package):
+    from karpo_decision.families import qwen
+
+    def gpu_only(*args, **kwargs):
+        pytest.fail("FLA received CPU tensors")
+
+    install_fla(monkeypatch, gpu_only, package=package)
+    ckpt = checkpoint(qwen, tiny)
+    ckpt.config.temperatures = {"choice": 1.0}
+    d = module.Decider(ckpt)
+    request = {"questions": {"q0": {"type": "choice", "criteria": {"a": None, "b": None, "c": None}}}}
+    plan = [sequence(12, 1, 5)]
+    if Version(transformers.__version__) < Version("5.25.0"):
+        with pytest.raises(ImportError, match="transformers>=5.25.0"):
+            d.decide(request, plans=[plan])
+    else:
+        assert d.decide(request, plans=[plan])["answers"]["q0"]["choice"] in ("a", "b", "c")

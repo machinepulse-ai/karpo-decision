@@ -4,7 +4,7 @@ Bug reports, documentation fixes, and code changes are welcome.
 
 ## Reporting a bug
 
-[Open an issue](https://github.com/machinepulse-ai/karpo-decision/issues/new) with a minimal example,
+[Open a bug report](https://github.com/machinepulse-ai/karpo-decision/issues/new?template=1-bug.yml) with a minimal example,
 the expected result, and what happened. For inference issues, include the checkpoint, device, backend,
 and versions of Python, PyTorch or MLX, and Transformers. Use synthetic inputs and remove credentials
 and private data from logs.

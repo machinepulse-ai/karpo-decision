@@ -1,0 +1,22 @@
+name: Feature or compatibility request
+description: Suggest a feature or request support for a model, device, or backend.
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Describe your use case and where you get stuck today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would work for you?
+      description: A short example of the desired behavior or API is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Include relevant checkpoints, devices, backends, or workarounds. Use public examples only.

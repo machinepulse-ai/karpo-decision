@@ -99,6 +99,23 @@ def test_gemm_matches_the_dequantized_product(rows, width, out):
 
 
 @needs_mx
+def test_gemm_is_the_block_scaled_recipe_bit_for_bit():
+    """``torch._scaled_mm`` on e8m0 scales runs ``scaled_mm``'s BlockWise1x32 recipe: the same product exactly."""
+    import torch.nn.functional as F
+
+    if not hasattr(F, "ScalingType"):
+        pytest.skip("needs torch.nn.functional.scaled_mm")
+    mx = mxfp8.MxLinear(linear(5376, 4096))
+    q = mxfp8.Quantized.of(activation(300, 5376))
+    with torch.inference_mode():
+        got = mx(q)
+        want = F.scaled_mm(q.values, mx.weight.t(), q.swizzled(), F.ScalingType.BlockWise1x32, mx.weight_scales,
+                           F.ScalingType.BlockWise1x32, swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
+                           swizzle_b=F.SwizzleType.SWIZZLE_32_4_4, output_dtype=torch.bfloat16)
+    assert torch.equal(got.reshape(want.shape), want)
+
+
+@needs_mx
 def test_mx_linear_replays_under_a_cuda_graph():
     mx = mxfp8.MxLinear(linear(5376, 1024))
     x = activation(256, 5376)

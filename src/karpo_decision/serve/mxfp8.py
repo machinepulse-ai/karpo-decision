@@ -1,6 +1,6 @@
 """MXFP8 decoder projections, the FP8 path (``serve.fp8.quantize``) on compute capability 10.x: weights and
 activations in e4m3 with one power-of-two (e8m0) scale per 32 inputs along K, products by the block-scaled tensor-core
-GEMM (cuBLASLt, through the op behind PyTorch's ``torch.nn.functional.scaled_mm``: float32 accumulation, bf16 out).
+GEMM (cuBLASLt, through ``torch._scaled_mm`` given e8m0 scales: float32 accumulation, bf16 out).
 There the row-scaled GEMM of ``serve.fp8`` runs well below this one, and a block's scale needs no reduction over its
 row, so each activation is quantized in the Triton kernel that makes it (its norm, the MLP's gelu * up) in one pass.
 
@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from ..families.gemma import fused
 from ..prequantized import CUDA
@@ -46,9 +45,6 @@ WIDTH_MULTIPLE = GROUP * TILE_COLS
 MX_MAJORS = (10,)
 #: gelu_pytorch_tanh: 0.5 * x * (1 + tanh(GELU_SCALE * (x + GELU_CUBIC * x^3))).
 GELU_SCALE, GELU_CUBIC = math.sqrt(2 / math.pi), 0.044715
-#: ``scaled_mm``'s MXFP8 recipe and scale layout, as the integers ``torch._scaled_mm_v2`` takes.
-RECIPE, SWIZZLE = (([F.ScalingType.BlockWise1x32.value], [F.SwizzleType.SWIZZLE_32_4_4.value])
-                   if hasattr(F, "ScalingType") else ([], []))
 
 
 def _quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -180,8 +176,8 @@ class Quantized:
 
 def supported(device: torch.device) -> bool:
     """Whether ``device`` serves FP8 this way: compute capability 10.x, Triton, and a PyTorch with MXFP8
-    ``scaled_mm``."""
-    if device.type != CUDA or triton is None or not RECIPE or not hasattr(torch, "_scaled_mm_v2"):
+    ``_scaled_mm`` (e8m0 scales)."""
+    if device.type != CUDA or triton is None or not hasattr(torch, "float8_e8m0fnu"):
         return False
     return torch.cuda.get_device_capability(device)[0] in MX_MAJORS
 
@@ -201,8 +197,11 @@ class MxLinear(torch.nn.Module):
 
     def forward(self, x: torch.Tensor | Quantized) -> torch.Tensor:
         q = x if isinstance(x, Quantized) else Quantized.of(x)
-        out = torch._scaled_mm_v2(q.values, self.weight.t(), [q.swizzled()], RECIPE, SWIZZLE, [self.weight_scales],
-                                  RECIPE, SWIZZLE, None, q.dtype)
+        # The block-scaled GEMM as torch._scaled_mm picks it from e8m0 scales: the same cuBLASLt kernel as
+        # torch.nn.functional.scaled_mm's BlockWise1x32 recipe, with about 8 us less host time a call (short requests
+        # are bound by the host's launches).
+        out = torch._scaled_mm(q.values, self.weight.t(), scale_a=q.swizzled(), scale_b=self.weight_scales,
+                               out_dtype=q.dtype)
         return out.reshape(*q.shape[:-1], self.out_features)
 
 

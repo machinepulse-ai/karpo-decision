@@ -3,8 +3,8 @@
   off the 128-row tiles), and its fused norm and gelu match the compiled ops' outputs quantized;
 - on compute capability 10.x: the block-scaled GEMM matches the float32 product of the dequantized operands (one row to
   many, rows on and off the tiles), an ``MxLinear`` stays near its bf16 ``Linear``, a CUDA graph replays it, and
-  ``fp8.quantize`` makes every projection of a tiny Gemma 4 an ``MxLinear`` near the bf16 one it replaced, its packed
-  forward finite."""
+  ``fp8.quantize`` makes every projection of a tiny Gemma 4 an ``MxLinear`` (gate and up merged into one) near the
+  bf16 one it replaced, its packed forward finite."""
 
 import sys
 import types
@@ -65,7 +65,8 @@ def test_kernel_fuses_the_norm_and_the_gate():
     assert (got.values.view(torch.uint8) != values.view(torch.uint8)).float().mean() < 1e-4  # the RMS sum's order
     assert (got.codes != codes).float().mean() < 1e-4
     gate, up = (torch.randn(1, 300, 1024, device=GPU, dtype=torch.bfloat16) * 2 for _ in range(2))
-    got = mxfp8.Quantized.of(gate, up=up)
+    got = mxfp8.Quantized.of(torch.cat((gate, up), -1), gated=True)
+    assert got.shape == gate.shape
     values, codes = mxfp8._quantize(fused.gelu_mul(gate, up).reshape(-1, 1024))
     assert (got.values.view(torch.uint8) != values.view(torch.uint8)).float().mean() < 1e-4  # tanh's last bit
     assert torch.equal(got.codes, codes)
@@ -175,9 +176,17 @@ def test_fp8_quantize_makes_mx_projections_near_bf16():
     assert packed.norm_input is mxfp8.norm and packed.mlp is mxfp8.mlp
     with torch.inference_mode():
         for path, plain in linears.items():
-            replaced, x = lm.get_submodule(path), inputs[plain]
-            y = plain(x).float()
-            assert isinstance(replaced, mxfp8.MxLinear), path
-            assert ((replaced(x).float() - y).norm() / y.norm()) < 0.05, path
+            parent, name = path.rsplit(".", 1)
+            x, y = inputs[plain], plain(inputs[plain]).float()
+            if name in ("gate_proj", "up_proj"):  # one GEMM, gate's outputs then up's
+                assert getattr(lm.get_submodule(parent), name) is None, path
+                both = getattr(lm.get_submodule(parent), mxfp8.GATE_UP)
+                assert isinstance(both, mxfp8.MxLinear), path
+                got = both(x).float().split(both.out_features // 2, -1)[name == "up_proj"]
+            else:
+                replaced = lm.get_submodule(path)
+                assert isinstance(replaced, mxfp8.MxLinear), path
+                got = replaced(x).float()
+            assert ((got - y).norm() / y.norm()) < 0.05, path
         got = packed(pack(seqs, None, GPU)).float()
     assert torch.isfinite(got).all()

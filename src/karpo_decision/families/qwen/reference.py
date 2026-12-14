@@ -77,15 +77,25 @@ def left_pad(sequences: Sequence[Encoded], pad_id: int) -> dict[str, torch.Tenso
     return inputs
 
 
+def _check_cpu_and_mps_kernels() -> None:
+    """Older Transformers binds GPU kernels at import time without checking the input device."""
+    packages = []
+    if callable(getattr(sys.modules.get("causal_conv1d"), "causal_conv1d_fn", None)):
+        packages.append("causal-conv1d")
+    if any(callable(getattr(sys.modules.get(name), "chunk_gated_delta_rule", None))
+           for name in ("fla", "fla.ops.gated_delta_rule")):
+        packages.append("flash-linear-attention")
+    if packages and Version(transformers.__version__) < Version("5.25.0"):
+        installed = " and ".join(packages)
+        raise ImportError(f"Qwen3.5 on CPU or MPS with {installed} requires transformers>=5.25.0. "
+                          f"Upgrade Transformers or use an environment without {installed}.")
+
+
 def reference_hidden(backbone: Any, sequences: Sequence[Encoded], attention: Attention, pad_id: int) -> torch.Tensor:
     """(M, hidden) final hidden states at every marker, sequences in order, markers in question order."""
     device = next(backbone.parameters()).device
-    # Older Transformers binds FLA at model import time without checking the input device.
-    if (device.type in ("cpu", "mps") and "fla" in sys.modules and Version(transformers.__version__) < Version("5.25.0")
-            and any(callable(getattr(sys.modules.get(name), "chunk_gated_delta_rule", None))
-                    for name in ("fla", "fla.ops.gated_delta_rule"))):
-        raise ImportError("Qwen3.5 on CPU or MPS with flash-linear-attention requires transformers>=5.25.0. "
-                          "Upgrade Transformers or use an environment without flash-linear-attention.")
+    if device.type in ("cpu", "mps"):
+        _check_cpu_and_mps_kernels()
     inputs = {key: value.to(device) for key, value in left_pad(sequences, pad_id).items()}
     if attention == "bidirectional":
         with bidirectional_masks(backbone.language_model):

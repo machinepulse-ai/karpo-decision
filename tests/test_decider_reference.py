@@ -117,28 +117,33 @@ def sequence(length, questions, seed):
                    markers=markers)
 
 
-def install_fla(monkeypatch, kernel=None, *, package="fla"):
-    """Transformers chooses the kernel at import time. Repeat that choice with the test's FLA modules."""
+def install_kernel(monkeypatch, package, kernel):
+    """Repeat Transformers' import-time choice with a test double for the optional kernel."""
     from transformers.integrations import use_kernel_func_from_hub_with_fallback
     from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
 
-    for name in ("fla", "fla.ops.gated_delta_rule"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    if kernel is not None:
-        monkeypatch.setattr(sys.modules[package], "chunk_gated_delta_rule", kernel, raising=False)
-    dispatch = use_kernel_func_from_hub_with_fallback("chunk_gated_delta_rule", "fla")
-    native = inspect.unwrap(modeling.torch_chunk_gated_delta_rule)
-    monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", dispatch(native))
+    if package == "causal_conv1d":
+        name = target = "causal_conv1d_fn"
+    else:
+        name, target = "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule"
+    monkeypatch.setattr(sys.modules[package], name, kernel, raising=False)
+    dispatch = use_kernel_func_from_hub_with_fallback(name, package.split(".")[0])
+    monkeypatch.setattr(modeling, target, dispatch(inspect.unwrap(getattr(modeling, target))))
 
 
 @pytest.fixture
-def without_fla(monkeypatch):
-    # Only replace dispatch on installations that would send the numeric tests' CPU tensors to FLA.
-    if "fla" in sys.modules and Version(transformers.__version__) < Version("5.25.0"):
-        install_fla(monkeypatch)
+def native_kernels(monkeypatch, tiny):
+    """Isolate CPU tests from optional GPU packages on the development machine."""
+    packages = ("fla", "fla.ops.gated_delta_rule", "causal_conv1d")
+    loaded = {name for name in packages if name in sys.modules}
+    for name in packages:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    if Version(transformers.__version__) < Version("5.25.0"):
+        for package in loaded & {"fla", "causal_conv1d"}:
+            install_kernel(monkeypatch, package, None)
 
 
-def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_encoder, without_fla):
+def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_encoder, native_kernels):
     """Left padding never leaks into a sequence: a pack gives each sequence the logits it gets on its own."""
     from karpo_decision.families import qwen
 
@@ -155,7 +160,7 @@ def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_enco
 
 
 @torch.inference_mode()
-def test_logits_follow_the_original_marker_order(tiny, no_encoder, without_fla):
+def test_logits_follow_the_original_marker_order(tiny, no_encoder, native_kernels):
     from karpo_decision.families import qwen
     from karpo_decision.families.qwen.reference import bidirectional_masks
 
@@ -170,21 +175,30 @@ def test_logits_follow_the_original_marker_order(tiny, no_encoder, without_fla):
         torch.testing.assert_close(torch.stack(rows), target, atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("package", ["fla", "fla.ops.gated_delta_rule"])
-def test_cpu_with_flash_linear_attention_installed(tiny, no_encoder, monkeypatch, package):
+@pytest.mark.parametrize(("packages", "installed"), [
+    (("fla",), "flash-linear-attention"),
+    (("fla.ops.gated_delta_rule",), "flash-linear-attention"),
+    (("causal_conv1d",), "causal-conv1d"),
+    (("causal_conv1d", "fla"), "causal-conv1d and flash-linear-attention"),
+])
+def test_cpu_with_optional_gpu_kernels(tiny, no_encoder, native_kernels, monkeypatch, packages, installed):
     from karpo_decision.families import qwen
 
     def gpu_only(*args, **kwargs):
-        pytest.fail("FLA received CPU tensors")
+        pytest.fail(f"{installed} received CPU tensors")
 
-    install_fla(monkeypatch, gpu_only, package=package)
     ckpt = checkpoint(qwen, tiny)
     ckpt.config.temperatures = {"choice": 1.0}
     d = module.Decider(ckpt)
     request = {"questions": {"q0": {"type": "choice", "criteria": {"a": None, "b": None, "c": None}}}}
     plan = [sequence(12, 1, 5)]
-    if Version(transformers.__version__) < Version("5.25.0"):
-        with pytest.raises(ImportError, match="transformers>=5.25.0"):
-            d.decide(request, plans=[plan])
-    else:
-        assert d.decide(request, plans=[plan])["answers"]["q0"]["choice"] in ("a", "b", "c")
+    expected = d.decide(request, plans=[plan])
+    for package in packages:
+        install_kernel(monkeypatch, package, gpu_only)
+
+    if Version(transformers.__version__) >= Version("5.25.0"):
+        assert d.decide(request, plans=[plan]) == expected
+        # Exercise the guard even when the installed Transformers already dispatches by device.
+        monkeypatch.setattr(qwen.reference, "transformers", types.SimpleNamespace(__version__="5.21.0"))
+    with pytest.raises(ImportError, match=rf"{installed}.*transformers>=5\.25\.0"):
+        d.decide(request, plans=[plan])

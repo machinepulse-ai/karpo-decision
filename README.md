@@ -114,9 +114,9 @@ the default PyTorch backend. The base install is enough.
 decider = Decider.from_pretrained(checkpoint_dir, device="mps")  # or device="cpu"
 ```
 
-If you also installed `flash-linear-attention` (for example, through the `qwen` extra), use
-`transformers>=5.25.0` so CPU and MPS tensors stay on the PyTorch path. With older Transformers versions,
-use an environment without `flash-linear-attention`.
+If your environment also includes `flash-linear-attention` (from the `qwen` extra) or `causal-conv1d`, use
+`transformers>=5.25.0`. Earlier versions can send CPU and MPS tensors to GPU kernels. With those versions,
+use a separate environment with just the base install.
 
 On CPU and MPS, `Decider` runs the Transformers backbone on a left-padded batch. This reference pass is slower
 than the packed CUDA pass. FP8 and pre-quantized checkpoints require CUDA for Qwen3.5.

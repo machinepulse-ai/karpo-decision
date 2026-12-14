@@ -1,0 +1,37 @@
+name: Bug report
+description: Report an installation error, crash, or unexpected decision.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Use synthetic inputs and remove credentials,
+        private paths, and identifying details from logs and screenshots.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce it?
+      description: Include the smallest example or command that shows the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the details you know. For installation errors, share the install command.
+      placeholder: |
+        karpo-decision version or commit, Python, OS
+        Checkpoint, device, backend, precision
+        PyTorch, Transformers, MLX, or flash-linear-attention versions
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant error or traceback
+      description: Paste only the relevant lines after removing sensitive information.
+      render: text

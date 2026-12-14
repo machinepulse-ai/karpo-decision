@@ -121,7 +121,12 @@ class Fp8Linear(torch.nn.Module):
 def quantize(model: torch.nn.Module) -> int:
     """Every decoder layer's projections to ``Fp8Linear``, in place, a layer at a time (each layer's bf16 weights freed
     as it goes), and ``norm`` and ``mlp`` as the ``norm_input`` and ``mlp`` hooks of ``model`` (a ``Packed``). Returns
-    how many projections were replaced."""
+    how many projections were replaced. On compute capability 10.x, MXFP8 projections and hooks instead
+    (``serve.mxfp8``)."""
+    from . import mxfp8  # it builds on this module
+
+    if mxfp8.applies(model):
+        return mxfp8.quantize(model)
     replaced = 0
     for layer in model.layers:
         for parent in list(layer.modules()):

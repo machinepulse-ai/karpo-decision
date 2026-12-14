@@ -15,6 +15,8 @@ from packaging.version import Version
 
 from karpo_decision import decider as module
 from karpo_decision.encoding import Encoded
+from karpo_decision.families import qwen
+from karpo_decision.families.qwen.reference import MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH, bidirectional_masks
 from karpo_decision.model.readout import Readout
 
 #: Plain-text token ids used for random sequences (well below the special tokens), and the pad id.
@@ -138,15 +140,13 @@ def native_kernels(monkeypatch, tiny):
     loaded = {name for name in packages if name in sys.modules}
     for name in packages:
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    if Version(transformers.__version__) < Version("5.25.0"):
+    if Version(transformers.__version__) < MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH:
         for package in loaded & {"fla", "causal_conv1d"}:
             install_kernel(monkeypatch, package, None)
 
 
 def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_encoder, native_kernels):
     """Left padding never leaks into a sequence: a pack gives each sequence the logits it gets on its own."""
-    from karpo_decision.families import qwen
-
     torch.manual_seed(1)
     d = module.Decider(checkpoint(qwen, tiny))
     assert d.model is None
@@ -161,9 +161,6 @@ def test_sequences_of_different_lengths_read_out_alone_or_together(tiny, no_enco
 
 @torch.inference_mode()
 def test_logits_follow_the_original_marker_order(tiny, no_encoder, native_kernels):
-    from karpo_decision.families import qwen
-    from karpo_decision.families.qwen.reference import bidirectional_masks
-
     d = module.Decider(checkpoint(qwen, tiny))
     seqs = [sequence(30, 2, 3), sequence(12, 3, 4)]
     expected = []
@@ -182,8 +179,6 @@ def test_logits_follow_the_original_marker_order(tiny, no_encoder, native_kernel
     (("causal_conv1d", "fla"), "causal-conv1d and flash-linear-attention"),
 ])
 def test_cpu_with_optional_gpu_kernels(tiny, no_encoder, native_kernels, monkeypatch, packages, installed):
-    from karpo_decision.families import qwen
-
     def gpu_only(*args, **kwargs):
         pytest.fail(f"{installed} received CPU tensors")
 
@@ -196,9 +191,10 @@ def test_cpu_with_optional_gpu_kernels(tiny, no_encoder, native_kernels, monkeyp
     for package in packages:
         install_kernel(monkeypatch, package, gpu_only)
 
-    if Version(transformers.__version__) >= Version("5.25.0"):
+    if Version(transformers.__version__) >= MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH:
         assert d.decide(request, plans=[plan]) == expected
         # Exercise the guard even when the installed Transformers already dispatches by device.
         monkeypatch.setattr(qwen.reference, "transformers", types.SimpleNamespace(__version__="5.21.0"))
-    with pytest.raises(ImportError, match=rf"{installed}.*transformers>=5\.25\.0"):
+    with pytest.raises(ImportError) as error:
         d.decide(request, plans=[plan])
+    assert f"with {installed} requires transformers>={MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH}." in str(error.value)

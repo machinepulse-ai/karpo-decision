@@ -22,6 +22,9 @@ from transformers.masking_utils import create_recurrent_attention_mask
 from ...config import Attention
 from ...encoding import Encoded
 
+#: Earlier Transformers versions can send CPU and MPS tensors to FLA or causal-conv1d.
+MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH = Version("5.25.0")
+
 
 @contextmanager
 def bidirectional_masks(language_model: torch.nn.Module) -> Iterator[None]:
@@ -78,16 +81,17 @@ def left_pad(sequences: Sequence[Encoded], pad_id: int) -> dict[str, torch.Tenso
 
 
 def _check_cpu_and_mps_kernels() -> None:
-    """Older Transformers binds GPU kernels at import time without checking the input device."""
+    """Check the kernels Transformers imports when the Qwen model module loads."""
     packages = []
     if callable(getattr(sys.modules.get("causal_conv1d"), "causal_conv1d_fn", None)):
         packages.append("causal-conv1d")
     if any(callable(getattr(sys.modules.get(name), "chunk_gated_delta_rule", None))
            for name in ("fla", "fla.ops.gated_delta_rule")):
         packages.append("flash-linear-attention")
-    if packages and Version(transformers.__version__) < Version("5.25.0"):
+    if packages and Version(transformers.__version__) < MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH:
         installed = " and ".join(packages)
-        raise ImportError(f"Qwen3.5 on CPU or MPS with {installed} requires transformers>=5.25.0. "
+        raise ImportError(f"Qwen3.5 on CPU or MPS with {installed} requires "
+                          f"transformers>={MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH}. "
                           f"Upgrade Transformers or use an environment without {installed}.")
 
 

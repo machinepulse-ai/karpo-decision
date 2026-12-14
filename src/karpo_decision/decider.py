@@ -2,11 +2,14 @@
 
 >>> decider = Decider.from_pretrained("path/to/checkpoint", device="cuda")
 >>> decider.decide({"state": "...", "questions": {"next": {"type": "choice", "criteria": {...}}}})
+
+Off CUDA (CPU, Apple Silicon's MPS), a family with a reference forward pass (Qwen3.5) answers through it: the
+unmodified Transformers backbone over one left-padded batch, the computation its packed CUDA pass reproduces.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,12 +39,27 @@ MLX_INSTALL_EXTRA = "karpo-decision[mlx]"
 
 
 class Decider:
+    #: The family's reference forward pass, used in place of the packed one off CUDA (None: the packed pass).
+    reference: Callable[..., torch.Tensor] | None = None
+
     def __init__(self, ckpt: checkpoints.Checkpoint, max_length: int = DEFAULT_MAX_LENGTH,
                  token_budget: int = DEFAULT_TOKEN_BUDGET) -> None:
         self.ckpt = ckpt
         self.config = ckpt.config
         self.encoder = Encoder(ckpt.processor, ckpt.config.codes, template(ckpt.config.template), ckpt.config.marker)
-        self.model = ckpt.family.Packed(ckpt.backbone, ckpt.config.attention).eval()
+        self.device = next(ckpt.backbone.parameters()).device
+        self.reference = getattr(ckpt.family, "reference_hidden", None) if self.device.type != "cuda" else None
+        if self.reference is not None:
+            if ckpt.quantization:
+                raise ValueError(f"a pre-quantized checkpoint ({ckpt.quantization}) runs the packed pass, on CUDA")
+            pad = ckpt.processor.tokenizer.pad_token_id
+            if pad is None:
+                raise ValueError("the reference pass left-pads, and the tokenizer has no pad token")
+            self.pad_id = pad
+            self.model = None
+            ckpt.backbone.eval()
+        else:
+            self.model = ckpt.family.Packed(ckpt.backbone, ckpt.config.attention).eval()
         #: ``prequantized.FP8``, ``NVFP4`` or ``MIXED``: a pre-quantized checkpoint, activations quantized in the fused
         #: ops.
         self.quantization = ckpt.quantization
@@ -49,7 +67,6 @@ class Decider:
             prequantized.attach(self.model, self.quantization)
         self.readout = ckpt.readout.eval()
         self.backend = BACKEND_TORCH
-        self.device = next(ckpt.backbone.parameters()).device
         self.max_length = max_length
         self.token_budget = token_budget
 
@@ -131,15 +148,19 @@ class Decider:
             yield request, {key: results[index, key] for key in request["questions"]}, plan
 
     def _packs(self, parts: list[tuple[int, Encoded]]) -> Iterator[list[tuple[int, Encoded]]]:
-        """Consecutive parts filling at most ``token_budget`` tokens per pack (always at least one part)."""
+        """Consecutive parts filling at most ``token_budget`` tokens per pack (always at least one part). The reference
+        pass left-pads a pack to its longest part, so there a pack holds its part count times that length."""
         group: list[tuple[int, Encoded]] = []
-        used = 0
+        used = width = 0
         for item in parts:
-            if group and used + item[1].length > self.token_budget:
+            length = item[1].length
+            tokens = (len(group) + 1) * max(width, length) if self.reference is not None else used + length
+            if group and tokens > self.token_budget:
                 yield group
-                group, used = [], 0
+                group, used, width = [], 0, 0
             group.append(item)
-            used += item[1].length
+            used += length
+            width = max(width, length)
         if group:
             yield group
 
@@ -150,7 +171,10 @@ class Decider:
         vision = getattr(self.encoder.processor, "vision", None)
         if vision is not None:
             sequences = vision.read(sequences)
-        hidden = self.model(pack(sequences, self.ckpt.backbone, self.device))
+        if self.reference is not None:
+            hidden = self.reference(self.ckpt.backbone, sequences, self.config.attention, self.pad_id)
+        else:
+            hidden = self.model(pack(sequences, self.ckpt.backbone, self.device))
         flat = self.readout(hidden).cpu()
         out, cursor = [], 0
         for s in sequences:

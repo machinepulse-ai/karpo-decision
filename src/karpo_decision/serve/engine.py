@@ -71,7 +71,7 @@ class DecisionIndexEngine(Engine):
         if backend == BACKEND_TORCH:
             if quantize_bits is not None or group_size is not None:
                 raise ValueError(f"quantize_bits and group_size are only supported for backend={BACKEND_MLX!r}")
-            require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs)
+            require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs, device=device)
             qwen = backbone_type(checkpoint) == QWEN
             if torch.device(device).index is not None:
                 torch.cuda.set_device(torch.device(device))

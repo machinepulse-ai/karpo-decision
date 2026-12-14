@@ -9,15 +9,21 @@ differences, so the two agree.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 import torch
+import transformers
+from packaging.version import Version
 from transformers.masking_utils import create_recurrent_attention_mask
 
 from ...config import Attention
 from ...encoding import Encoded
+
+#: Earlier Transformers versions can send CPU and MPS tensors to FLA or causal-conv1d.
+MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH = Version("5.25.0")
 
 
 @contextmanager
@@ -74,9 +80,26 @@ def left_pad(sequences: Sequence[Encoded], pad_id: int) -> dict[str, torch.Tenso
     return inputs
 
 
+def _check_cpu_and_mps_kernels() -> None:
+    """Check the kernels Transformers imports when the Qwen model module loads."""
+    packages = []
+    if callable(getattr(sys.modules.get("causal_conv1d"), "causal_conv1d_fn", None)):
+        packages.append("causal-conv1d")
+    if any(callable(getattr(sys.modules.get(name), "chunk_gated_delta_rule", None))
+           for name in ("fla", "fla.ops.gated_delta_rule")):
+        packages.append("flash-linear-attention")
+    if packages and Version(transformers.__version__) < MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH:
+        installed = " and ".join(packages)
+        raise ImportError(f"Qwen3.5 on CPU or MPS with {installed} requires "
+                          f"transformers>={MIN_TRANSFORMERS_FOR_DEVICE_DISPATCH}. "
+                          f"Upgrade Transformers or use an environment without {installed}.")
+
+
 def reference_hidden(backbone: Any, sequences: Sequence[Encoded], attention: Attention, pad_id: int) -> torch.Tensor:
     """(M, hidden) final hidden states at every marker, sequences in order, markers in question order."""
     device = next(backbone.parameters()).device
+    if device.type in ("cpu", "mps"):
+        _check_cpu_and_mps_kernels()
     inputs = {key: value.to(device) for key, value in left_pad(sequences, pad_id).items()}
     if attention == "bidirectional":
         with bidirectional_masks(backbone.language_model):

@@ -192,7 +192,7 @@ def load_decider(checkpoint: str, device: torch.device | str | None, max_length:
     several questions or a screenshot included, up to min(``max_length``, 65,536) tokens, captured after compiling the
     layers, minutes); other passes run without the graphs. A path the backbone or backend does not run is refused
     before loading (``serve.paths``)."""
-    require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs, backend=backend)
+    require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs, backend=backend, device=device)
     if backend == BACKEND_MLX:
         decider = Decider.from_pretrained(checkpoint, device=device or BACKEND_MLX, max_length=max_length,
                                           backend=backend, quantize_bits=quantize_bits, group_size=group_size)

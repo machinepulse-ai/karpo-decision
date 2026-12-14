@@ -12,7 +12,9 @@ A family is a subpackage with:
 - ``logit_cap(backbone)``: the soft cap the backbone's language-model head puts on its logits (None when it has none),
   kept by a readout head started from that head's rows;
 - ``Packed(backbone, attention, checkpoint_every=0, recompute="layer", offload=False, keep_every=0)``: the packed
-  forward pass (``model.packed.PackedLayers``).
+  forward pass (``model.packed.PackedLayers``);
+- optionally ``reference_hidden(backbone, sequences, attention, pad_id)``: the unpacked forward pass the packed one
+  reproduces, which ``Decider`` runs off CUDA in place of ``Packed``.
 """
 
 from __future__ import annotations

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import torch
+
 from ..config import DecisionConfig
 from ..families import model_type
-from ..prequantized import MIXED, NVFP4, checkpoint_scheme
+from ..families.qwen import MODEL_TYPE as QWEN
+from ..prequantized import CUDA, MIXED, NVFP4, checkpoint_scheme
 
 #: The names of the opt-in paths, also the engine's options.
 FP8, GRAPHS, TRITON_ATTENTION = "fp8", "graphs", "triton_attention"
@@ -29,7 +32,7 @@ GEMMA_PATHS = frozenset({FP8, GRAPHS, TRITON_ATTENTION})
 PATHS: dict[str, frozenset[str]] = {
     "gemma4": GEMMA_PATHS,
     "gemma4_unified": GEMMA_PATHS,
-    "qwen3_5": frozenset({FP8, GRAPHS}),
+    QWEN: frozenset({FP8, GRAPHS}),
 }
 
 
@@ -40,9 +43,10 @@ def backbone_type(checkpoint: str | Path) -> str:
 
 
 def require(checkpoint: str | Path, fp8: bool = False, triton_attention: bool = False,
-            graphs: bool = False, backend: str = BACKEND_TORCH) -> frozenset[str]:
+            graphs: bool = False, backend: str = BACKEND_TORCH,
+            device: torch.device | str | None = None) -> frozenset[str]:
     """The opt-in paths of the checkpoint's backbone; ValueError when ``fp8``, ``triton_attention`` or ``graphs`` is
-    asked of a backbone or backend that does not run it."""
+    asked of a backbone, backend or device that does not run it."""
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     name = backbone_type(checkpoint)
@@ -59,6 +63,8 @@ def require(checkpoint: str | Path, fp8: bool = False, triton_attention: bool = 
         if name not in MLX_MODELS:
             raise ValueError(f"backend={BACKEND_MLX!r} is not supported for {name} checkpoints")
         return frozenset()
+    if fp8 and name == QWEN and device is not None and torch.device(device).type != CUDA:
+        raise ValueError(f"fp8 requires CUDA for Qwen3.5 checkpoints, got {device}")
     supported = PATHS.get(name, frozenset())
     for path, asked in ((FP8, fp8), (TRITON_ATTENTION, triton_attention), (GRAPHS, graphs)):
         if asked and path not in supported:

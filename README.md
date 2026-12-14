@@ -36,7 +36,7 @@ pip install karpo-decision
 
 Optional extras:
 
-- Qwen3.5 checkpoints (linear-attention kernels):
+- Qwen3.5 checkpoints on CUDA (linear-attention kernels):
 
   ```bash
   pip install "karpo-decision[qwen]"
@@ -104,6 +104,22 @@ python -m karpo_decision.backends.mlx.convert path/to/karpo-decision-31B path/to
 
 Pre-quantized MLX directories are auto-detected by `Decider.from_pretrained(mlx_dir, backend="mlx")`. Serving over HTTP
 runs single-process with `python -m karpo_decision.serve.server --checkpoint <dir> --backend mlx [--quantize-bits 4]`.
+
+### Qwen3.5 on CPU and MPS (PyTorch)
+
+The Qwen3.5 checkpoints (`karpo-decision-0.8B` to `karpo-decision-9B`) run on CPU and Apple Silicon (MPS) with
+the default PyTorch backend. The base install is enough.
+
+```python
+decider = Decider.from_pretrained(checkpoint_dir, device="mps")  # or device="cpu"
+```
+
+If your environment also includes `flash-linear-attention` (from the `qwen` extra) or `causal-conv1d`, use
+`transformers>=5.25.0`. Earlier versions can send CPU and MPS tensors to GPU kernels. With those versions,
+use a separate environment with just the base install.
+
+On CPU and MPS, `Decider` runs the Transformers backbone on a left-padded batch. This reference pass is slower
+than the packed CUDA pass. FP8 and pre-quantized checkpoints require CUDA for Qwen3.5.
 
 ## Serving
 

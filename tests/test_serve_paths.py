@@ -8,6 +8,7 @@ import json
 import types
 
 import pytest
+import torch
 
 from karpo_decision.config import DecisionConfig
 from karpo_decision.decider import DEFAULT_MAX_LENGTH
@@ -160,6 +161,14 @@ def test_qwen_warms_up_with_a_screenshot(tmp_path, monkeypatch):
                         classmethod(lambda cls, directory, device="cuda", **_: "plain"))
     decider, warmup = server.load_decider(path, "cuda:0")
     assert decider == "plain" and len(images_of(warmup)[1]) == 1
+
+
+@pytest.mark.parametrize("device", ["cpu", torch.device("mps")])
+def test_qwen_refuses_fp8_off_cuda_before_loading(tmp_path, monkeypatch, device):
+    path = checkpoint(tmp_path, "qwen3_5", template=QWEN_TEMPLATE)
+    monkeypatch.setattr(server.Decider, "from_pretrained", classmethod(lambda *_, **__: pytest.fail("loaded")))
+    with pytest.raises(ValueError, match="fp8 requires CUDA"):
+        server.load_decider(path, device, fp8=True)
 
 
 def test_qwen_refuses_triton_attention(tmp_path, monkeypatch):

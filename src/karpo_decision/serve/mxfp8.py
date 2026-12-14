@@ -69,34 +69,32 @@ def dequantize(values: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
     return (values.float().reshape(rows, width // GROUP, GROUP) * scale[..., None]).reshape(rows, width)
 
 
-#: Inputs per program step of the Triton quantization (a multiple of ``GROUP``).
-KERNEL_BLOCK = 512
-#: The named constants the kernel reads, as its constexpr arguments.
-KERNEL_CONSTANTS = {"GROUP": GROUP, "E4M3_MAX": E4M3_MAX, "MANTISSA_BITS": MANTISSA_BITS,
-                    "MANTISSA_MASK": MANTISSA_MASK, "FACTOR_BIAS": FACTOR_BIAS, "E8M0_NAN": E8M0_NAN,
-                    "TILE_ROWS": TILE_ROWS, "TILE_COLS": TILE_COLS, "TILE_RUNS": TILE_RUNS, "TILE_BYTES": TILE_BYTES,
-                    "RUN_BYTES": RUN_BYTES, "GELU_SCALE": GELU_SCALE, "GELU_CUBIC": GELU_CUBIC}
+#: Inputs per program step of the Triton quantization (a multiple of ``GROUP``), and its warps per program.
+KERNEL_BLOCK = 2048
+KERNEL_WARPS = 4
 
 if triton is not None:
+    # The module's constants as the kernel reads them: a Triton kernel reads only constexpr globals. Globals rather
+    # than arguments keep each launch's argument binding short; a layer launches the kernel four times.
+    _GROUP, _E4M3_MAX, _MANTISSA_BITS, _MANTISSA_MASK, _FACTOR_BIAS, _E8M0_NAN = map(
+        tl.constexpr, (GROUP, E4M3_MAX, MANTISSA_BITS, MANTISSA_MASK, FACTOR_BIAS, E8M0_NAN))
+    _TILE_ROWS, _TILE_COLS, _TILE_RUNS, _TILE_BYTES, _RUN_BYTES = map(
+        tl.constexpr, (TILE_ROWS, TILE_COLS, TILE_RUNS, TILE_BYTES, RUN_BYTES))
+    _GELU_SCALE, _GELU_CUBIC = tl.constexpr(GELU_SCALE), tl.constexpr(GELU_CUBIC)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["rows"])
     def _quantize_kernel(x_ptr, second_ptr, values_ptr, codes_ptr, swizzled_ptr, rows, width, eps,
-                         NORM: tl.constexpr, WEIGHTED: tl.constexpr, GATED: tl.constexpr, BLOCK: tl.constexpr,
-                         GROUP: tl.constexpr, E4M3_MAX: tl.constexpr, MANTISSA_BITS: tl.constexpr,
-                         MANTISSA_MASK: tl.constexpr, FACTOR_BIAS: tl.constexpr, E8M0_NAN: tl.constexpr,
-                         TILE_ROWS: tl.constexpr, TILE_COLS: tl.constexpr, TILE_RUNS: tl.constexpr,
-                         TILE_BYTES: tl.constexpr, RUN_BYTES: tl.constexpr, GELU_SCALE: tl.constexpr,
-                         GELU_CUBIC: tl.constexpr):
+                         NORM: tl.constexpr, WEIGHTED: tl.constexpr, GATED: tl.constexpr, BLOCK: tl.constexpr):
         """One row per program, ``BLOCK`` inputs per step: the row (with ``NORM``, its RMS norm, ``second_ptr``
         holding the norm's weight when ``WEIGHTED``; with ``GATED``, gelu_tanh(x) * up, ``second_ptr`` holding ``up``)
         rounded to bf16, then ``_quantize``'s values and codes, the codes written twice (row-major and in cuBLASLt's
         layout, ``swizzle``'s). Rows past ``rows`` up to the next multiple of ``TILE_ROWS`` only zero their codes in
-        that layout. The constants are the module's (``KERNEL_CONSTANTS``)."""
+        that layout. Not specialized on ``rows``, which changes with every pack."""
         row = tl.program_id(0).to(tl.int64)  # row * width passes 2^31 on long packs of the widest projections
-        groups = width // GROUP
-        tile = ((row // TILE_ROWS) * (groups // TILE_COLS) * TILE_BYTES + (row % TILE_RUNS) * RUN_BYTES
-                + ((row % TILE_ROWS) // TILE_RUNS) * TILE_COLS)
-        group = tl.arange(0, BLOCK // GROUP)
+        groups = width // _GROUP
+        tile = ((row // _TILE_ROWS) * (groups // _TILE_COLS) * _TILE_BYTES + (row % _TILE_RUNS) * _RUN_BYTES
+                + ((row % _TILE_ROWS) // _TILE_RUNS) * _TILE_COLS)
+        group = tl.arange(0, BLOCK // _GROUP)
         if row < rows:
             step = tl.arange(0, BLOCK)
             if NORM:
@@ -116,25 +114,25 @@ if triton is not None:
                     v = v.to(tl.bfloat16).to(tl.float32)
                 if GATED:
                     up = tl.load(second_ptr + row * width + start + step, mask=inside, other=0.0).to(tl.float32)
-                    inner = GELU_SCALE * (v + GELU_CUBIC * v * v * v)
+                    inner = _GELU_SCALE * (v + _GELU_CUBIC * v * v * v)
                     v = (0.5 * v * (1.0 + libdevice.tanh(inner)) * up).to(tl.bfloat16).to(tl.float32)
-                v = tl.reshape(v, (BLOCK // GROUP, GROUP))
+                v = tl.reshape(v, (BLOCK // _GROUP, _GROUP))
                 peak = tl.max(tl.abs(v), axis=1)
-                bits = tl.fdiv(peak, tl.full(peak.shape, E4M3_MAX, tl.float32), ieee_rounding=True)
+                bits = tl.fdiv(peak, tl.full(peak.shape, _E4M3_MAX, tl.float32), ieee_rounding=True)
                 bits = bits.to(tl.int32, bitcast=True)
-                code = tl.minimum((bits >> MANTISSA_BITS) + ((bits & MANTISSA_MASK) != 0).to(tl.int32), E8M0_NAN)
-                factor = ((FACTOR_BIAS - code) << MANTISSA_BITS).to(tl.float32, bitcast=True)
-                q = tl.minimum(tl.maximum(v * factor[:, None], -E4M3_MAX), E4M3_MAX).to(tl.float8e4nv)
+                code = tl.minimum((bits >> _MANTISSA_BITS) + ((bits & _MANTISSA_MASK) != 0).to(tl.int32), _E8M0_NAN)
+                factor = ((_FACTOR_BIAS - code) << _MANTISSA_BITS).to(tl.float32, bitcast=True)
+                q = tl.minimum(tl.maximum(v * factor[:, None], -_E4M3_MAX), _E4M3_MAX).to(tl.float8e4nv)
                 tl.store(values_ptr + row * width + start + step, tl.reshape(q, (BLOCK,)), mask=inside)
-                g = start // GROUP + group
+                g = start // _GROUP + group
                 raw = code.to(tl.uint8)
                 tl.store(codes_ptr + row * groups + g, raw, mask=g < groups)
-                tl.store(swizzled_ptr + tile + (g // TILE_COLS) * TILE_BYTES + g % TILE_COLS, raw, mask=g < groups)
+                tl.store(swizzled_ptr + tile + (g // _TILE_COLS) * _TILE_BYTES + g % _TILE_COLS, raw, mask=g < groups)
         else:
             for start in range(0, width, BLOCK):
-                g = start // GROUP + group
-                tl.store(swizzled_ptr + tile + (g // TILE_COLS) * TILE_BYTES + g % TILE_COLS,
-                         tl.zeros((BLOCK // GROUP,), tl.uint8), mask=g < groups)
+                g = start // _GROUP + group
+                tl.store(swizzled_ptr + tile + (g // _TILE_COLS) * _TILE_BYTES + g % _TILE_COLS,
+                         tl.zeros((BLOCK // _GROUP,), tl.uint8), mask=g < groups)
 
 
 @dataclass
@@ -164,7 +162,7 @@ class Quantized:
         if padded:
             _quantize_kernel[(padded,)](flat, flat if second is None else second, values, codes, swizzled, rows,
                                         width, eps, NORM=norm is not None, WEIGHTED=weight is not None,
-                                        GATED=up is not None, BLOCK=KERNEL_BLOCK, **KERNEL_CONSTANTS)
+                                        GATED=up is not None, BLOCK=KERNEL_BLOCK, num_warps=KERNEL_WARPS)
         return Quantized(values, codes, x.shape, x.dtype, swizzled.view(E8M0))
 
     def swizzled(self) -> torch.Tensor:

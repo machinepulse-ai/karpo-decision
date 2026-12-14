@@ -134,7 +134,9 @@ An image is read from its header when a request is planned and decoded once, whe
 decode answers 400 (in a request split into several packs, possibly after the earlier packs ran).
 `--fp8` and `--graphs` run on every checkpoint, alone or together; `--triton-attention` on the Gemma checkpoints.
 `--fp8` runs the decoder projections in FP8 (answers move by more than bf16 noise); without `--graphs` it is slower
-than the plain path on the Qwen3.5 checkpoints.
+than the plain path on the Qwen3.5 checkpoints. On compute capability 10.x the Gemma projections run as MXFP8 (e4m3
+with a power-of-two scale per 32 inputs, quantized inside the norm and gelu kernels), faster there than row scales;
+other GPUs keep one scale per row.
 `--graphs` replays CUDA graphs captured at startup (2-7 minutes; the layers are compiled first on Qwen3.5). Gemma:
 single-question text-only requests up to the Gemma graphs' limit, not with the `blackwell` extra's kernels. Qwen3.5:
 any request read as one sequence (several questions or a screenshot included) up to min(`--max-length`, 65,536)
@@ -200,7 +202,7 @@ torchrun --standalone --nproc_per_node 1 -m karpo_decision.serve.server --checkp
 
 - `fp8`: e4m3 weights with one scale per output row, activations scaled per row as they arrive: the projections
   `--fp8` makes at load, so a pre-quantized FP8 checkpoint answers as `--fp8` does (same weights and scales, bit for
-  bit). It needs a GPU with FP8 tensor cores (compute capability 8.9 or later) and refuses to load elsewhere.
+  bit), except on compute capability 10.x, where `--fp8` runs MXFP8 and the checkpoint keeps its row scales. It needs a GPU with FP8 tensor cores (compute capability 8.9 or later) and refuses to load elsewhere.
 - `nvfp4`: W4A4, weights and activations in FP4 (e2m1) groups of 16 with e4m3 group scales and a float32 scale per
   tensor; weights rounded to nearest (no GPTQ). The activations' per-tensor scales are calibrated on requests like the
   ones the model will answer (`--calibration`: one System One request body per line, or `{"request": body}`), read

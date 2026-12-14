@@ -308,6 +308,10 @@ uv venv --python 3.12 .venv && uv pip install --python .venv -e '.[dev]'
 .venv/bin/ruff check src tests
 ```
 
+## Contributing
+
+See the [contribution guide](CONTRIBUTING.md) for how to report a bug, test a change, and submit a pull request.
+
 ## License
 
 Copyright 2026 MachinePulse Pte. Ltd.
@@ -317,3 +321,11 @@ The code in this repository is licensed under the Apache License, Version 2.0 ([
 The model weights are not part of this repository. They are licensed separately, under the Apache License,
 Version 2.0, in each model's Hugging Face repository (for the 31B:
 [LICENSE](https://huggingface.co/MachinePulseAI/karpo-decision-31B/blob/main/LICENSE)).
+
+### Attribution
+
+If your product or service uses this library, we appreciate a link to the project.
+
+> [Powered by karpo-decision (MachinePulse)](https://github.com/machinepulse-ai/karpo-decision)
+
+This credit is optional. See [ATTRIBUTION](ATTRIBUTION) for third-party credits and redistribution guidance.

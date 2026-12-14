@@ -1,0 +1,40 @@
+karpo-decision
+Copyright 2026 MachinePulse Pte. Ltd.
+https://github.com/machinepulse-ai/karpo-decision
+
+Optional credit
+---------------
+
+If your product or service uses this library, we appreciate the following
+credit, with a link to the project where possible.
+
+    Powered by karpo-decision (MachinePulse)
+    https://github.com/machinepulse-ai/karpo-decision
+
+This credit is optional. The Apache License 2.0 in LICENSE governs the code.
+See Section 4 for redistribution requirements, including which notices to
+preserve and how to mark changes.
+
+Contributors
+------------
+
+The Git history records authorship. See CONTRIBUTING.md for how to credit
+co-authors and document third-party work.
+
+Third-party work
+----------------
+
+The MLX backend draws on karpo-apple-silicon for chunked attention,
+last-layer readout at marker positions, and checkpoint conversion and
+validation. The relevant source files also credit the original project.
+
+    karpo-apple-silicon
+    Copyright 2026 FluxCode Studio and the karpo-apple-silicon contributors
+    Apache License 2.0
+    https://github.com/fluxcodestudio/karpo-apple-silicon/blob/main/NOTICE
+
+Model weights
+-------------
+
+Model weights are distributed separately. See the license, notices, and
+model card in the corresponding Hugging Face repository linked in README.md.

@@ -103,14 +103,19 @@ DEFAULT_MAX_REQUEST_TOKENS = 120_000
 #: does not see. Read from ``MAX_REQUEST_IMAGES_ENV`` (0: no limit).
 MAX_REQUEST_IMAGES_ENV = "KARPO_MAX_REQUEST_IMAGES"
 DEFAULT_MAX_REQUEST_IMAGES = 64
+#: ``1``: bf16 GEMMs keep their split-K partial sums in float32 (``allow_bf16_reduced_precision_reduction`` off),
+#: set once at startup, before anything compiles; unset, blank or ``0``: PyTorch's default. cuBLASLt's in-place
+#: split-K with a bias epilogue otherwise rounds partial sums to bf16 (pytorch/pytorch#207005).
+BF16_FULL_REDUCTION_ENV = "KARPO_BF16_FULL_REDUCTION"
 #: The status a request is logged with when its client left before it ran (nginx's for a client that closed first).
 CLIENT_GONE = 499
-#: The screenshot warm-up: a blank page as a JPEG data URL in the state, with one question.
+#: The screenshot warm-up: a blank page as a JPEG data URL in the state, with two questions (``warm_up``).
 SCREENSHOT_WARMUP_SIZE = (768, 480)
 SCREENSHOT_WARMUP_GREY = (200, 200, 200)
 SCREENSHOT_WARMUP_JPEG_QUALITY = 75
 SCREENSHOT_WARMUP_PAGE = {"url": "about:blank"}
-SCREENSHOT_WARMUP_QUESTIONS = {"blank": {"type": "noul", "instructions": "Is the page blank?"}}
+SCREENSHOT_WARMUP_QUESTIONS = {"blank": {"type": "noul", "instructions": "Is the page blank?"},
+                               "grey": {"type": "noul", "instructions": "Is the page grey?"}}
 #: Requests whose first pack has its pixels before the GPU is free (``Decider.prepare``): the one running and the next.
 PREPARED_AHEAD = 2
 #: The ranks pass requests and answers to each other on the CPU.
@@ -137,6 +142,16 @@ def request_limit(name: str, default: int, unit: str, environ: Mapping[str, str]
     if not text.isdecimal():
         raise ValueError(f"{name} must be a whole number of {unit} (0: no limit), not {text!r}")
     return int(text)
+
+
+def bf16_full_reduction(environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether ``BF16_FULL_REDUCTION_ENV`` asks for float32 split-K reductions in bf16 GEMMs; sets it when it does."""
+    text = environ.get(BF16_FULL_REDUCTION_ENV, "").strip()
+    if text not in ("", "0", "1"):
+        raise ValueError(f"{BF16_FULL_REDUCTION_ENV} must be 0 or 1, not {text!r}")
+    if text == "1":
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    return text == "1"
 
 
 def request_token_limit(environ: Mapping[str, str] = os.environ) -> int:
@@ -178,6 +193,15 @@ def warmup_request(checkpoint: str) -> Request:
     if template(DecisionConfig.load(checkpoint).template).kind == BLOCKS:
         return gemma_graphs.WARMUP_REQUEST
     return screenshot_request()
+
+
+def warm_up(decider: Any, request: Request) -> None:
+    """Answers ``request``, and with several questions its first question alone too: the ops a Qwen3.5 checkpoint runs
+    at the question markers outside its graphs compile once for one marker and once for several (seconds on a GPU),
+    so both happen before the server listens instead of in its first requests."""
+    decider.decide(request)
+    if len(request["questions"]) > 1:
+        decider.decide({**request, "questions": dict(list(request["questions"].items())[:1])})
 
 
 def load_decider(checkpoint: str, device: torch.device | str | None, max_length: int = DEFAULT_MAX_LENGTH,
@@ -514,7 +538,10 @@ class Handler(BaseHTTPRequestHandler):
         tokens = response["usage"]["input_tokens"]
         self._send(200, {"id": f"decision-{uuid.uuid4().hex}", "model": self.server.name,
                          "answers": response["answers"], "usage": {"input_tokens": tokens, "output_tokens": 0}}, timing)
-        hashes = self.server.hasher.hash_request(plan, request) if self.server.hasher is not None else {}
+        hashes = {}
+        if self.server.hasher is not None:  # after the answer is sent: the state's span is found here
+            plan = [decider.encoder.with_state_span(plan[0]), *plan[1:]]
+            hashes = self.server.hasher.hash_request(plan, request)
         log(event="request", status=200, questions=len(response["answers"]), tokens=tokens, sequences=len(plan),
             images=images, encode_ms=round(encode_ms, 1), share_ms=round(shared, 1), model_ms=round(model_ms, 1),
             queue_ms=round(ticket.queue_ms, 1), total_ms=round((done - start) * 1000, 1), **hashes)
@@ -551,6 +578,7 @@ def main() -> None:
     args = arguments()
     # Before loading: a value that does not read stops the server at once.
     max_request_tokens, max_request_images = request_token_limit(), request_image_limit()
+    full_reduction = bf16_full_reduction()
     if args.backend == BACKEND_MLX:
         started = time.time()
         decider, warmup = load_decider(args.checkpoint, None, args.max_length, fp8=args.fp8,
@@ -558,7 +586,7 @@ def main() -> None:
                                        backend=BACKEND_MLX, quantize_bits=args.quantize_bits,
                                        group_size=args.group_size)
         loaded = time.time()
-        decider.decide(warmup)
+        warm_up(decider, warmup)
         ranks = Ranks(Runner(decider, None), [])
         info = {"ranks": 1, "backend": BACKEND_MLX, "attention": decider.config.attention,
                 "path": path_name(False, False), "kernels": [], "max_length": decider.max_length,
@@ -588,7 +616,7 @@ def main() -> None:
     decider, warmup = load_decider(args.checkpoint, device, args.max_length, fp8=args.fp8,
                                    triton_attention=args.triton_attention, graphs=args.graphs)
     loaded = time.time()
-    decider.decide(warmup)
+    warm_up(decider, warmup)
     runner = Runner(decider, device)
     if rank != 0:
         follow(runner, groups[rank - 1], rank)
@@ -600,7 +628,7 @@ def main() -> None:
             "path": path_name(args.fp8, captured, decider.quantization), "weights": decider.quantization or BF16,
             "kernels": (["triton-attention"] if args.triton_attention else []) + kernels(decider.ckpt.backbone),
             "max_length": decider.max_length, "max_request_tokens": max_request_tokens,
-            "max_request_images": max_request_images}
+            "max_request_images": max_request_images, "bf16_full_reduction": full_reduction}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
     server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
                     max_request_images=max_request_images)

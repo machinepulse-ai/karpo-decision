@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import io
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pybase64
@@ -69,6 +69,10 @@ class Encoded:
     #: Half-open token span ``(start, end)`` of the request's ``state`` inside ``input_ids``, for content-free
     #: request/prefix hash logging (None when not recorded).
     state_span: tuple[int, int] | None = None
+    #: With images: the prompt text, the state's character span in it and the image count, from which
+    #: ``Encoder.with_state_span`` finds ``state_span`` when it is needed (tokenizing the text around the state again),
+    #: off the request's path.
+    state_text: tuple[str, int, int, int] | None = None
     #: Block layouts with images: leading entries of ``images`` belonging to the shared block (repeated in each
     #: sequence on overflow), so multi-sequence plans do not count shared images more than once.
     shared_images: int = 0
@@ -227,11 +231,21 @@ class Encoder:
             raise ValueError("readout markers do not match the questions after tokenization")
         mm = inputs.get("mm_token_type_ids")
         mm_1d = None if mm is None else mm[0]
-        state_span = self._state_span(text, char_start, char_end, batch, ids, mm_1d, len(images))
+        # Text alone: the span from the tokenizer's offsets, at once. With images: later, if at all
+        # (``with_state_span``).
+        state_span = None if images else self._state_span(text, char_start, char_end, batch, ids, mm_1d, 0)
         return Encoded(keys=tuple(request["questions"]), counts=tuple(len(options(q)[0]) for q in questions),
                        input_ids=ids, markers=markers, mm_token_type_ids=mm_1d,
                        pixel_values=inputs.get("pixel_values"), image_grid_thw=inputs.get("image_grid_thw"),
-                       state_span=state_span)
+                       state_span=state_span, state_text=(text, char_start, char_end, len(images)) if images else None)
+
+    def with_state_span(self, encoded: Encoded) -> Encoded:
+        """``encoded`` with its ``state_span`` found, for one encoded with images (``Encoded.state_text``)."""
+        if encoded.state_text is None:
+            return encoded
+        text, char_start, char_end, images = encoded.state_text
+        span = self._state_span(text, char_start, char_end, None, encoded.input_ids, encoded.mm_token_type_ids, images)
+        return replace(encoded, state_span=span, state_text=None)
 
     def plan(self, request: Request, max_length: int | None) -> list[Encoded]:
         """The request as one sequence, its questions halved until every part fits ``max_length`` (a block template's

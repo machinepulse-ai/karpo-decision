@@ -194,6 +194,11 @@ def qwen_joint_encoder(fast_tokenizer: PreTrainedTokenizerFast) -> Encoder:
     return Encoder(processor, codes, JointTemplate(), "<|fim_suffix|>")
 
 
+def spanned(encoder: Encoder, plan: list[Encoded]) -> list[Encoded]:
+    """The plan as the server hashes it: the first sequence's state span found (after the answer is sent)."""
+    return [encoder.with_state_span(plan[0]), *plan[1:]]
+
+
 def state_with_tokens(tokenizer: PreTrainedTokenizerFast, target_tokens: int) -> str:
     """Build deterministic state text with at least ``target_tokens`` tokens and clean prefix growth."""
     chunks = [f"step_{i:05d} checkout item " for i in range(target_tokens)]
@@ -601,8 +606,8 @@ def test_joint_preview_with_images_populates_img_h_and_preserves_state_h(
     }
 
     h_text = hasher.hash_request(qwen_preview_encoder.plan(req_text, 32_768), req_text)
-    h_a = hasher.hash_request(qwen_preview_encoder.plan(req_img_a, 32_768), req_img_a)
-    h_b = hasher.hash_request(qwen_preview_encoder.plan(req_img_b, 32_768), req_img_b)
+    h_a = hasher.hash_request(spanned(qwen_preview_encoder, qwen_preview_encoder.plan(req_img_a, 32_768)), req_img_a)
+    h_b = hasher.hash_request(spanned(qwen_preview_encoder, qwen_preview_encoder.plan(req_img_b, 32_768)), req_img_b)
 
     assert "shared_h" not in h_text and "shared_h" not in h_a and "shared_h" not in h_b
     assert "img_h" not in h_text
@@ -629,8 +634,8 @@ def test_joint_preview_overflow_preserves_state_h_and_single_img_h(
     split = qwen_preview_encoder.plan(req, whole[0].length - 1)
     assert len(split) == 2
 
-    h_whole = hasher.hash_request(whole, req)
-    h_split = hasher.hash_request(split, req)
+    h_whole = hasher.hash_request(spanned(qwen_preview_encoder, whole), req)
+    h_split = hasher.hash_request(spanned(qwen_preview_encoder, split), req)
     assert "shared_h" not in h_whole and "shared_h" not in h_split
     assert h_whole["state_h"] == h_split["state_h"]
     assert h_whole["pfx_h"] == h_split["pfx_h"]
@@ -1022,3 +1027,19 @@ def test_hashing_executes_outside_runner_lock(
         release_second.set()
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_a_state_span_found_after_encoding_is_the_one_found_while_encoding(qwen_preview_encoder: Encoder):
+    """With images, ``encode`` leaves the state's span to ``with_state_span``; it is the span the eager search finds
+    from the same text, so the hashes logged after the answer do not change."""
+    req = {"state": {"page": "checkout item " * 40, "viewport_screenshot": {"type": "image_url",
+                                                                         "image_url": {"url": data_url(make_png())}}},
+           "questions": {"next": {"type": "noul", "instructions": "Is it done?"}}}
+    encoder = qwen_preview_encoder
+    encoded = encoder.plan(req, None)[0]
+    assert encoded.state_span is None and encoded.state_text is not None
+    text, start, end, images = encoded.state_text
+    eager = encoder._state_span(text, start, end, None, encoded.input_ids, encoded.mm_token_type_ids, images)
+    found = encoder.with_state_span(encoded)
+    assert eager is not None and found.state_span == eager and found.state_text is None
+    assert encoder.with_state_span(found) is found

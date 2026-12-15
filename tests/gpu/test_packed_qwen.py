@@ -161,6 +161,6 @@ def test_packed_convolution_kernel_matches_the_reference_convolution():
         return out.float(), x.grad.float(), weight.grad.float()
 
     got = run(lambda: causal_conv1d(x, weight, activation="silu", cu_seqlens=cu.cuda(), cu_seqlens_cpu=cu)[0])
-    want = run(lambda: torch.nn.functional.silu(packed_conv(x.transpose(1, 2), weight, seqpos)).transpose(1, 2))
+    want = run(lambda: torch.nn.functional.silu(packed_conv(x, weight, seqpos)))
     for g, w in zip(got, want, strict=True):
         assert ((g - w).abs().max() / w.abs().max()).item() < 2e-2

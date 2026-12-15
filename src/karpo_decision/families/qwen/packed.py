@@ -45,13 +45,15 @@ def _kernels() -> tuple[Any, Any, Any]:
 
 
 def packed_conv(x: torch.Tensor, weight: torch.Tensor, seqpos: torch.Tensor) -> torch.Tensor:
-    """Depthwise causal convolution over (1, C, T) whose taps never reach before a sequence's start (fp32 sums)."""
+    """Depthwise causal convolution over (1, T, C) whose taps never reach before a sequence's start (fp32 sums).
+    Tokens stay the outer dimension, as the projection writes them: the compiled kernel then reads and writes rows of
+    channels in order, where a (1, C, T) view of the same tensor strides across it (about 4x slower)."""
     taps = weight.shape[-1]
     xf = x.float()
-    out = xf * weight[:, taps - 1, None].float()
+    out = xf * weight[:, taps - 1].float()
     for shift in range(1, taps):
-        shifted = F.pad(xf, (shift, 0))[..., : x.shape[-1]]
-        out = out + shifted * (seqpos >= shift).float() * weight[:, taps - 1 - shift, None].float()
+        shifted = F.pad(xf, (0, 0, shift, 0))[:, : x.shape[1]]
+        out = out + shifted * (seqpos >= shift).float()[:, None] * weight[:, taps - 1 - shift].float()
     return out.to(x.dtype)
 
 
@@ -83,12 +85,12 @@ class Packed(PackedLayers):
             mixed, _ = self._conv(mod.in_proj_qkv(x), mod.conv1d.weight.squeeze(1), activation=mod.activation,
                                   cu_seqlens=p.plan, cu_seqlens_cpu=p.cu_cpu)
         else:
-            mixed = packed_conv(mod.in_proj_qkv(x).transpose(1, 2), mod.conv1d.weight.squeeze(1), p.seqpos)
-            mixed = ACT2FN[mod.activation](mixed).transpose(1, 2)
+            mixed = ACT2FN[mod.activation](packed_conv(mod.in_proj_qkv(x), mod.conv1d.weight.squeeze(1), p.seqpos))
         query, key, value = torch.split(mixed, [mod.key_dim, mod.key_dim, mod.value_dim], dim=-1)
-        query = query.reshape(1, length, -1, mod.head_k_dim)
-        key = key.reshape(1, length, -1, mod.head_k_dim)
-        value = value.reshape(1, length, -1, mod.head_v_dim)
+        # Each its own buffer, made by the kernel that makes ``mixed`` (the delta rule copies a strided input).
+        query = query.reshape(1, length, -1, mod.head_k_dim).contiguous()
+        key = key.reshape(1, length, -1, mod.head_k_dim).contiguous()
+        value = value.reshape(1, length, -1, mod.head_v_dim).contiguous()
         g, beta = fused.decay(a, b, mod.A_log, mod.dt_bias)
         repeat = mod.num_v_heads // mod.num_k_heads
         if repeat > 1:

@@ -87,9 +87,10 @@ class Packed(PackedLayers):
         else:
             mixed = ACT2FN[mod.activation](packed_conv(mod.in_proj_qkv(x), mod.conv1d.weight.squeeze(1), p.seqpos))
         query, key, value = torch.split(mixed, [mod.key_dim, mod.key_dim, mod.value_dim], dim=-1)
-        query = query.reshape(1, length, -1, mod.head_k_dim)
-        key = key.reshape(1, length, -1, mod.head_k_dim)
-        value = value.reshape(1, length, -1, mod.head_v_dim)
+        # Each its own buffer, made by the kernel that makes ``mixed`` (the delta rule copies a strided input).
+        query = query.reshape(1, length, -1, mod.head_k_dim).contiguous()
+        key = key.reshape(1, length, -1, mod.head_k_dim).contiguous()
+        value = value.reshape(1, length, -1, mod.head_v_dim).contiguous()
         g, beta = fused.decay(a, b, mod.A_log, mod.dt_bias)
         repeat = mod.num_v_heads // mod.num_k_heads
         if repeat > 1:

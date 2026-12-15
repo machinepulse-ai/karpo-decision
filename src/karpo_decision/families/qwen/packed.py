@@ -92,9 +92,8 @@ class Packed(PackedLayers):
         key = key.reshape(1, length, -1, mod.head_k_dim).contiguous()
         value = value.reshape(1, length, -1, mod.head_v_dim).contiguous()
         g, beta = fused.decay(a, b, mod.A_log, mod.dt_bias)
-        repeat = mod.num_v_heads // mod.num_k_heads
-        if repeat > 1:
-            query, key = query.repeat_interleave(repeat, dim=2), key.repeat_interleave(repeat, dim=2)
+        # Fewer query/key heads than value heads: the delta rule's grouped value attention reads value head j with
+        # query/key head j // (value heads / key heads), the head repeat_interleave would put there.
         bounds = {} if p.cu_cpu is None else {"cu_seqlens": p.plan, "cu_seqlens_cpu": p.cu_cpu}
         rows = 1 if p.cu_cpu is not None else p.segments  # padded segments: one batch row each
 

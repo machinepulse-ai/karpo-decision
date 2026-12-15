@@ -103,6 +103,10 @@ DEFAULT_MAX_REQUEST_TOKENS = 120_000
 #: does not see. Read from ``MAX_REQUEST_IMAGES_ENV`` (0: no limit).
 MAX_REQUEST_IMAGES_ENV = "KARPO_MAX_REQUEST_IMAGES"
 DEFAULT_MAX_REQUEST_IMAGES = 64
+#: ``1``: bf16 GEMMs keep their split-K partial sums in float32 (``allow_bf16_reduced_precision_reduction`` off),
+#: set once at startup, before anything compiles; unset, blank or ``0``: PyTorch's default. cuBLASLt's in-place
+#: split-K with a bias epilogue otherwise rounds partial sums to bf16 (pytorch/pytorch#207005).
+BF16_FULL_REDUCTION_ENV = "KARPO_BF16_FULL_REDUCTION"
 #: The status a request is logged with when its client left before it ran (nginx's for a client that closed first).
 CLIENT_GONE = 499
 #: The screenshot warm-up: a blank page as a JPEG data URL in the state, with one question.
@@ -137,6 +141,16 @@ def request_limit(name: str, default: int, unit: str, environ: Mapping[str, str]
     if not text.isdecimal():
         raise ValueError(f"{name} must be a whole number of {unit} (0: no limit), not {text!r}")
     return int(text)
+
+
+def bf16_full_reduction(environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether ``BF16_FULL_REDUCTION_ENV`` asks for float32 split-K reductions in bf16 GEMMs; sets it when it does."""
+    text = environ.get(BF16_FULL_REDUCTION_ENV, "").strip()
+    if text not in ("", "0", "1"):
+        raise ValueError(f"{BF16_FULL_REDUCTION_ENV} must be 0 or 1, not {text!r}")
+    if text == "1":
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    return text == "1"
 
 
 def request_token_limit(environ: Mapping[str, str] = os.environ) -> int:
@@ -551,6 +565,7 @@ def main() -> None:
     args = arguments()
     # Before loading: a value that does not read stops the server at once.
     max_request_tokens, max_request_images = request_token_limit(), request_image_limit()
+    full_reduction = bf16_full_reduction()
     if args.backend == BACKEND_MLX:
         started = time.time()
         decider, warmup = load_decider(args.checkpoint, None, args.max_length, fp8=args.fp8,
@@ -600,7 +615,7 @@ def main() -> None:
             "path": path_name(args.fp8, captured, decider.quantization), "weights": decider.quantization or BF16,
             "kernels": (["triton-attention"] if args.triton_attention else []) + kernels(decider.ckpt.backbone),
             "max_length": decider.max_length, "max_request_tokens": max_request_tokens,
-            "max_request_images": max_request_images}
+            "max_request_images": max_request_images, "bf16_full_reduction": full_reduction}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
     server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
                     max_request_images=max_request_images)

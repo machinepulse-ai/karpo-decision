@@ -9,6 +9,7 @@ import threading
 import types
 
 import pytest
+import torch
 
 from karpo_decision.assets import resolve
 from karpo_decision.encoding import ImageError, LengthError
@@ -123,6 +124,26 @@ def test_a_limit_that_is_not_a_whole_number_is_refused(value):
         server.request_token_limit({server.MAX_REQUEST_TOKENS_ENV: value})
     with pytest.raises(ValueError, match=server.MAX_REQUEST_IMAGES_ENV):
         server.request_image_limit({server.MAX_REQUEST_IMAGES_ENV: value})
+
+
+def test_full_bf16_reductions_are_off_unless_the_environment_asks():
+    matmul = torch.backends.cuda.matmul
+    before = matmul.allow_bf16_reduced_precision_reduction
+    try:
+        matmul.allow_bf16_reduced_precision_reduction = True
+        for unset in ({}, {server.BF16_FULL_REDUCTION_ENV: " "}, {server.BF16_FULL_REDUCTION_ENV: "0"}):
+            assert server.bf16_full_reduction(unset) is False
+            assert matmul.allow_bf16_reduced_precision_reduction is True
+        assert server.bf16_full_reduction({server.BF16_FULL_REDUCTION_ENV: "1"}) is True
+        assert matmul.allow_bf16_reduced_precision_reduction is False
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = before
+
+
+@pytest.mark.parametrize("value", ["2", "true", "yes"])
+def test_a_full_bf16_reduction_setting_other_than_0_or_1_is_refused(value):
+    with pytest.raises(ValueError, match=server.BF16_FULL_REDUCTION_ENV):
+        server.bf16_full_reduction({server.BF16_FULL_REDUCTION_ENV: value})
 
 
 def test_a_request_past_the_limit_on_its_images_answers_422(post):

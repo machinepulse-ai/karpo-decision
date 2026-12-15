@@ -290,3 +290,14 @@ def test_a_claimed_asset_of_another_type_answers_422(post):
 
 def test_a_body_of_too_many_gzip_members_answers_400(post):
     assert post(None, {"Content-Encoding": "gzip"}, gzip.compress(b" ") * (wire.MAX_MEMBERS + 1))[0] == 400
+
+
+def test_the_warm_up_answers_several_questions_and_then_the_first_alone():
+    asked = []
+    decider = types.SimpleNamespace(decide=lambda request: asked.append(list(request["questions"])))
+    server.warm_up(decider, server.screenshot_request())
+    assert asked == [list(server.SCREENSHOT_WARMUP_QUESTIONS), list(server.SCREENSHOT_WARMUP_QUESTIONS)[:1]]
+    assert len(server.SCREENSHOT_WARMUP_QUESTIONS) > 1
+    asked.clear()
+    server.warm_up(decider, {"state": "page", "questions": {"only": {"type": "noul", "instructions": "?"}}})
+    assert asked == [["only"]]

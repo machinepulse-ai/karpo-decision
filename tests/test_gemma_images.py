@@ -111,12 +111,21 @@ def reference(model, seqs, bidir):
     """Transformers' text model, one sequence at a time, on input embeddings with the image features written in; rule
     A's masks, and in the sliding layers every soft token also sees its whole image."""
     lm, outs = model.language_model, []
+    image_seqs = [s for s in seqs if s.pixel_values is not None]
+    features = iter(())
+    if image_seqs:
+        # Vision pooling uses float32 even in this float64 model. Match the packed forward's image batch so
+        # pooling roundoff does not enter the comparison of the two text forwards.
+        pixels = torch.cat([s.pixel_values for s in image_seqs])
+        positions = torch.cat([s.image_position_ids for s in image_seqs])
+        counts = [(s.input_ids == TOKENS.soft).count_nonzero().item() for s in image_seqs]
+        features = iter(vision.embed(model, pixels, positions).split(counts))
     for s in seqs:
         seg, pos, ids = s.segment_ids.long(), s.positions, s.input_ids
         soft = ids == TOKENS.soft
         h = lm.embed_tokens(torch.where(soft, torch.zeros_like(ids), ids))
         if s.pixel_values is not None:
-            h[soft] = vision.embed(model, s.pixel_values, s.image_position_ids).to(h.dtype)
+            h[soft] = next(features).to(h.dtype)
         image = torch.cumsum((ids == TOKENS.begin).long(), 0).masked_fill(~soft, -1)
         same = (image[:, None] == image[None, :]) & (image[:, None] >= 0)
         masks = {"full_attention": rule_a(seg, pos, bidir=bidir),

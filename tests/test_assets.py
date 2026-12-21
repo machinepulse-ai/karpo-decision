@@ -86,7 +86,7 @@ def test_raw_bytes_and_wrapped_base64():
     (request("text", assets={"<k>": asset()}), "not referenced"),
     (request("<k>", assets={"<k>": {"type": "image", "part": "asset-0"}}), "multipart"),
     (request("<k>", assets={"<k>": {"format": "png", "data_base64": "%%%"}}), "not base64"),
-    (request({"shot": {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}}), "data:image"),
+    (request({"shot": {"type": "image_url", "image_url": {"url": "file:///tmp/a.png"}}}), "data:image"),
     (request({"shot": {"type": "image_url", "image_url": {}}}), "data:image"),
 ])
 def test_rule_breaks_are_asset_errors(body, message):

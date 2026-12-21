@@ -22,12 +22,13 @@ reads; the labels are checked to be one token after ``Answer: (`` and after ``\\
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
 
 from .protocol import Question, Request, describe, options
+from .remote_images import RemoteImages
 from .templates import DEFAULT_INSTRUCTIONS, BlockTemplate
 
 #: The line before each legacy image when a request has several (k from 1).
@@ -44,8 +45,9 @@ class Reader:
     (``vision.measure``), the images of the block being laid out kept in row order, and the request failing
     (``LengthError``) as soon as one block's inline images alone pass ``max_length``, before the next is read."""
 
-    def __init__(self, layout: BlockLayout, vision: Any, resolved: Any, max_length: int | None) -> None:
-        self.layout, self.vision, self.resolved, self.max_length = layout, vision, resolved, max_length
+    def __init__(self, layout: BlockLayout, measure: Callable[[Any], Any], resolved: Any,
+                 max_length: int | None) -> None:
+        self.layout, self.measure, self.resolved, self.max_length = layout, measure, resolved, max_length
         self.read: dict[int, Any] = {}
         self.placed: list[Any] = []
         self.need = 0
@@ -56,7 +58,7 @@ class Reader:
 
         value = self.resolved.inline[k]
         if id(value) not in self.read:
-            self.read[id(value)] = self.vision.measure(value)
+            self.read[id(value)] = self.measure(value)
         planned = self.read[id(value)]
         self.placed.append(planned)
         ids = self.layout.image(planned.tokens)
@@ -133,7 +135,7 @@ class BlockLayout:
             ids += self.image(n) + self.newline
         return ids
 
-    def measure_images(self, vision: Any, values: list[Any], max_length: int | None) -> list[Any]:
+    def measure_images(self, measure: Callable[[Any], Any], values: list[Any], max_length: int | None) -> list[Any]:
         """``values`` read one at a time (``vision.measure``): the processor scales even a tiny image up to its
         budget, so the request fails (``LengthError``) at the first image that takes the images' part of the shared
         block past ``max_length``, before the next is read."""
@@ -141,7 +143,7 @@ class BlockLayout:
 
         planned, need = [], 0
         for k, value in enumerate(values, start=1):
-            planned.append(vision.measure(value))
+            planned.append(measure(value))
             need += len(self.image(planned[-1].tokens)) + len(self.newline)
             if len(values) > 1:
                 need += len(self.tokenize(IMAGE_LABEL.format(k)))
@@ -179,8 +181,13 @@ class BlockLayout:
         vision = getattr(self.encoder.processor, "vision", None)
         if vision is None and (resolved.legacy or resolved.inline):
             raise TextOnlyError("this checkpoint reads text only")
-        legacy = self.measure_images(vision, resolved.legacy, max_length) if resolved.legacy else []
-        reader = Reader(self, vision, resolved, max_length) if resolved.inline else None
+        remote = RemoteImages()
+
+        def measure(value: Any) -> Any:
+            return vision.measure(remote.read(value))
+
+        legacy = self.measure_images(measure, resolved.legacy, max_length) if resolved.legacy else []
+        reader = Reader(self, measure, resolved, max_length) if resolved.inline else None
         items = list(resolved.questions.items())
         shared, state_start = self._shared(resolved.state, [q for _, q in items],
                                            [planned.tokens for planned in legacy], reader)

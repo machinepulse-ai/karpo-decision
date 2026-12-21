@@ -4,9 +4,9 @@
 
 Rank 0 serves ``POST /v1/systemone`` (``{"state", "questions"}`` in, ``{"id", "model", "answers", "usage"}`` out) and
 ``GET /healthz``, on loopback by default (no TLS or keys of its own). Images come as TypeSafe's System One sends them
-(``assets`` referenced from the state, instructions or criteria, as base64 or as the parts of a multipart/form-data
-body after its ``request`` JSON part), as ``image_url`` parts with data URLs anywhere in those, or as the legacy
-screenshot at ``state.viewport_screenshot`` and ``images`` (data URLs). A body may be compressed with one
+(``assets`` referenced from the state, instructions or criteria, as base64, HTTP(S) URLs or multipart/form-data
+parts), as ``image_url`` parts anywhere in those, or as the legacy screenshot at ``state.viewport_screenshot`` and
+``images`` (data or HTTP(S) URLs). A body may be compressed with one
 Content-Encoding (gzip, x-gzip or zstd) and is at most ``MAX_BODY_BYTES`` compressed and decompressed (413; another
 encoding 415). Rank 0 encodes each request, so one outside the contract or with a question too long for the model gets
 422, and a body, image or asset it cannot read gets 400, without reaching the other ranks; an image is read there from
@@ -79,7 +79,16 @@ from ..encoding import Encoded, ImageError, LengthError
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
 from ..prequantized import BF16, kernels
-from ..protocol import ASSETS, IMAGE_DATA_URL, IMAGE_URL, VIEWPORT_SCREENSHOT, Request, RequestError, images_of
+from ..protocol import (
+    ASSETS,
+    IMAGE_DATA_URL,
+    IMAGE_URL,
+    VIEWPORT_SCREENSHOT,
+    Request,
+    RequestError,
+    images_of,
+    is_image_url,
+)
 from ..templates import BLOCKS, template
 from . import graphs, qwen_fp8, qwen_graphs, wire
 from .fp8 import quantize
@@ -266,10 +275,10 @@ def read_body(body: Any, parts: Mapping[str, bytes]) -> Request:
 
 
 def check_images(request: Request) -> None:
-    """Legacy images come inline, a data URL each: a path would read the server's own files."""
+    """Legacy images in HTTP requests must be data or HTTP(S) URLs."""
     for image in images_of(request)[1]:
-        if not (isinstance(image, str) and image.startswith(IMAGE_DATA_URL)):
-            raise AssetError("an image must be a data:image/... URL")
+        if not is_image_url(image):
+            raise AssetError("an image must be a data:image/... or HTTP(S) URL")
 
 
 def connected(connection: socket.socket) -> bool:

@@ -21,7 +21,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 #: The most options one question may have: one answer code each (see ``codes.MAX_CODES``).
 MAX_OPTIONS = 255
-#: Where a request may carry the page screenshot (a data URL) inside the state.
+#: Where a request may carry the page screenshot inside the state.
 VIEWPORT_SCREENSHOT = "viewport_screenshot"
 #: The type of an OpenAI-style image part, and its field holding ``{URL: ...}``.
 IMAGE_URL = "image_url"
@@ -31,7 +31,7 @@ IMAGE_DATA_URL = "data:image/"
 #: The top-level map of a request's images by the key its text references them with (TypeSafe's System One).
 ASSETS = "assets"
 #: An asset's fields: its type (``IMAGE_ASSET``, or absent), and its image as base64 text with its format, as raw bytes
-#: (Python callers; the server puts each multipart part here), or as the name of a multipart part.
+#: (Python callers; the server puts each multipart part here), as a URL, or as the name of a multipart part.
 TYPE, IMAGE_ASSET = "type", "image"
 DATA_BASE64, FORMAT, DATA, PART = "data_base64", "format", "data", "part"
 #: The formats an asset with ``data_base64`` may name; the image's own bytes decide how it is read.
@@ -111,7 +111,7 @@ def validate(request: Request, max_options: int = MAX_OPTIONS) -> None:
 
 def validate_assets(assets: Any) -> None:
     """Raise ``RequestError`` unless ``assets`` is a nonempty map of keys to image assets, each with ``part``, with
-    ``data`` bytes, or with ``data_base64`` text and one of ``FORMATS``."""
+    ``data`` bytes, with ``data_base64`` text and one of ``FORMATS``, or with an HTTP(S) ``url``."""
     if not isinstance(assets, dict) or not assets:
         raise RequestError("'assets' must be a nonempty object")
     for key, asset in assets.items():
@@ -123,16 +123,25 @@ def validate_assets(assets: Any) -> None:
             if not isinstance(asset[PART], str):
                 raise RequestError(f"Asset {key!r}: 'part' must name a multipart part")
         elif not isinstance(asset.get(DATA), bytes):
-            if not isinstance(asset.get(DATA_BASE64), str):
-                raise RequestError(f"Asset {key!r}: needs 'data_base64' ('part' in a multipart request)")
-            if asset.get(FORMAT) not in FORMATS:
-                raise RequestError(f"Asset {key!r}: 'format' must be one of {', '.join(FORMATS)}")
+            if isinstance(asset.get(DATA_BASE64), str):
+                if asset.get(FORMAT) not in FORMATS:
+                    raise RequestError(f"Asset {key!r}: 'format' must be one of {', '.join(FORMATS)}")
+            elif not is_web_image_url(asset.get(URL)):
+                raise RequestError(f"Asset {key!r}: needs 'data_base64', an HTTP(S) 'url', or a multipart 'part'")
+
+
+def is_web_image_url(value: Any) -> bool:
+    return isinstance(value, str) and value[:8].lower().startswith(("http://", "https://"))
+
+
+def is_image_url(value: Any) -> bool:
+    return isinstance(value, str) and (value.startswith(IMAGE_DATA_URL) or is_web_image_url(value))
 
 
 def image_source(value: Any) -> Any:
-    """An image as ``encoding.open_image`` reads it: the URL of an ``image_url`` part, anything else unchanged."""
-    if isinstance(value, dict) and value.get("type") == IMAGE_URL:
-        return (value.get(IMAGE_URL) or {}).get("url")
+    """Unwrap the URL of an ``image_url`` part."""
+    if isinstance(value, dict) and value.get(TYPE) == IMAGE_URL and isinstance(value.get(IMAGE_URL), dict):
+        return value[IMAGE_URL].get(URL)
     return value
 
 

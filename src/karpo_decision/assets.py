@@ -22,7 +22,6 @@ from .protocol import (
     ASSETS,
     DATA,
     DATA_BASE64,
-    IMAGE_DATA_URL,
     IMAGE_URL,
     PART,
     TYPE,
@@ -30,6 +29,7 @@ from .protocol import (
     Question,
     Request,
     images_of,
+    is_image_url,
 )
 
 #: Around a sentinel: Unicode private-use characters, which JSON rendering and the escaping leave as they are.
@@ -40,7 +40,7 @@ SEARCHED = ("instructions", "criteria")
 
 class AssetError(ValueError):
     """The request breaks a rule of its images: an asset no string references, a multipart part outside a multipart
-    request, base64 that does not decode, an image part whose URL is not a data URL."""
+    request, base64 that does not decode, or an invalid image URL."""
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,7 @@ class Resolved:
     state: Any  # without the legacy screenshot; each inline image a sentinel
     questions: dict[str, Question]  # each inline image a sentinel
     legacy: list[Any]  # ``images_of``'s images, the screenshot first
-    inline: list[Any]  # each inline image's bytes or data URL, by sentinel number
+    inline: list[Any]  # each inline image's bytes or URL, by sentinel number
     pattern: re.Pattern[str] | None = None  # the sentinels' pattern; None without inline images
 
     def pieces(self, text: str) -> list[str | int]:
@@ -70,14 +70,14 @@ class _Finder:
         keys = sorted(assets, key=len, reverse=True)
         self.keys = re.compile("|".join(map(re.escape, keys))) if keys else None
         self.inline: list[Any] = []
-        self.data: dict[str, bytes] = {}  # each referenced asset's bytes, read once
+        self.data: dict[str, bytes | str] = {}  # each referenced asset's source, read once
 
     def walk(self, value: Any) -> Any:
         if isinstance(value, str):
             return value if self.keys is None else self.keys.sub(lambda m: self.place(self.asset(m.group())), value)
         if isinstance(value, dict):
             if _is_part(value):
-                return self.place(_data_url(value))
+                return self.place(_part_url(value))
             return {key: self.walk(item) for key, item in value.items()}
         if isinstance(value, list):
             return [self.walk(item) for item in value]
@@ -93,9 +93,9 @@ class _Finder:
         self.inline.append(source)
         return f"{SENTINEL_OPEN}{self.nonce}:{len(self.inline) - 1}{SENTINEL_CLOSE}"
 
-    def asset(self, key: str) -> bytes:
+    def asset(self, key: str) -> bytes | str:
         if key not in self.data:
-            self.data[key] = _image_bytes(key, self.assets[key])
+            self.data[key] = _asset_source(key, self.assets[key])
         return self.data[key]
 
 
@@ -121,12 +121,14 @@ def resolve(request: Request, max_images: int | None = None) -> Resolved:
     return Resolved(state, questions, legacy, finder.inline, pattern)
 
 
-def _image_bytes(key: str, asset: dict[str, Any]) -> bytes:
+def _asset_source(key: str, asset: dict[str, Any]) -> bytes | str:
     if asset.get(PART) is not None:
         raise AssetError(f"Asset {key!r} names multipart part {asset[PART]!r}, which only a multipart/form-data "
                          "request to the server carries")
     if isinstance(asset.get(DATA), bytes):
         return asset[DATA]
+    if not isinstance(asset.get(DATA_BASE64), str):
+        return asset[URL]
     try:
         return pybase64.b64decode("".join(asset[DATA_BASE64].split()), validate=True)
     except (binascii.Error, ValueError) as error:
@@ -153,8 +155,8 @@ def _has_part(value: Any) -> bool:
     return isinstance(value, list) and any(_has_part(item) for item in value)
 
 
-def _data_url(part: dict[str, Any]) -> str:
+def _part_url(part: dict[str, Any]) -> str:
     url = part[IMAGE_URL].get(URL)
-    if not (isinstance(url, str) and url.startswith(IMAGE_DATA_URL)):
-        raise AssetError("an image part's URL must be a data:image/... URL")
+    if not is_image_url(url):
+        raise AssetError("an image part's URL must be a data:image/... or HTTP(S) URL")
     return url

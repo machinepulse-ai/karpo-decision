@@ -20,6 +20,7 @@ from PIL import Image, PngImagePlugin
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from karpo_decision import remote_images
 from karpo_decision.codes import candidates
 from karpo_decision.encoding import Encoded, Encoder, image_bytes, image_size
 from karpo_decision.families.gemma.vision import ImageTokens, PlannedImage
@@ -473,6 +474,56 @@ def test_empty_and_newline_edge_states_on_both_templates(
 # ---------------------------------------------------------------------------
 # 3. Images (legacy, inline assets, image_url parts) & overflow deduplication
 # ---------------------------------------------------------------------------
+
+
+def test_http_accepts_remote_and_base64_images_in_the_same_request(gemma_encoder, monkeypatch):
+    raw = make_png()
+    remote_url = "https://images.example.com/checkout.png"
+    remote_part = {"type": "image_url", "image_url": {"url": remote_url}}
+    local_url = data_url(raw)
+    downloads = []
+
+    def download(url, limit):
+        downloads.append(url)
+        return raw
+
+    monkeypatch.setattr(remote_images, "_download", download)
+    request = {
+        "state": {"viewport_screenshot": remote_part, "shot": remote_part, "receipt": "<receipt>"},
+        "images": [local_url, remote_url],
+        "assets": {"<receipt>": {"type": "image", "url": remote_url}},
+        "questions": {"q": QUESTION_B},
+    }
+    httpd, _ = start_server(EncodingDecider(gemma_encoder))
+    try:
+        status, result = http_post(httpd, request)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200 and "q" in result["answers"]
+    assert downloads == [remote_url]
+
+
+def test_joint_overflow_hashes_the_downloaded_image_once(qwen_joint_encoder, monkeypatch):
+    raw = make_png()
+    remote_url = "https://images.example.com/checkout.png"
+    downloads = []
+
+    def download(url, limit):
+        downloads.append(url)
+        return raw
+
+    monkeypatch.setattr(remote_images, "_download", download)
+    request = {"state": "checkout", "questions": {"q1": QUESTION_A, "q2": QUESTION_B}, "images": [data_url(raw)]}
+    whole = qwen_joint_encoder.plan(request, None)
+    limit = whole[0].length - 1
+    base64_plan = qwen_joint_encoder.plan(request, limit)
+    remote_request = {**request, "images": [remote_url]}
+    remote_plan = qwen_joint_encoder.plan(remote_request, limit)
+    assert len(remote_plan) == len(base64_plan) == 2
+    hasher = RequestHasher("remote-img")
+    assert hasher.hash_request(remote_plan, remote_request) == hasher.hash_request(base64_plan, request)
+    assert downloads == [remote_url]
 
 
 def test_blocks_images_populate_img_h_and_alter_req_h(gemma_encoder: Encoder) -> None:

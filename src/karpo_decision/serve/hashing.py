@@ -129,6 +129,8 @@ def _extract_images(plan: Sequence[Encoded], request: Request | None) -> list[by
             for planned in seq.images[start:]:
                 out.append(_as_image_bytes(getattr(planned, "value", planned)))
         return out
+    if plan[0].image_sources is not None:
+        return [_as_image_bytes(value) for value in plan[0].image_sources]
     if request is not None:
         _, legacy = images_of(request)
         if legacy:

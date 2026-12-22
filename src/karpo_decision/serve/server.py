@@ -6,9 +6,9 @@ Rank 0 serves ``POST /v1/systemone`` (``{"state", "questions"}`` in, ``{"id", "m
 ``GET /healthz``, on loopback by default (no TLS or keys of its own). Images come as TypeSafe's System One sends them
 (``assets`` referenced from the state, instructions or criteria, as base64, HTTP(S) URLs or multipart/form-data
 parts), as ``image_url`` parts anywhere in those, or as the legacy screenshot at ``state.viewport_screenshot`` and
-``images`` (data or HTTP(S) URLs). A body may be compressed with one
-Content-Encoding (gzip, x-gzip or zstd) and is at most ``MAX_BODY_BYTES`` compressed and decompressed (413; another
-encoding 415). Rank 0 encodes each request, so one outside the contract or with a question too long for the model gets
+``images`` (data or HTTP(S) URLs). Fetching HTTP(S) images requires ``--allow-remote-images``. A body may be compressed
+with one Content-Encoding (gzip, x-gzip or zstd) and is at most ``MAX_BODY_BYTES`` compressed and decompressed
+(413; another encoding 415). Rank 0 encodes each request, so one outside the contract or too long for the model gets
 422, and a body, image or asset it cannot read gets 400, without reaching the other ranks; an image is read there from
 its header only, and one whose pixels then do not decode gets 400 from the rank that runs it. A request split into
 sequences repeats its state and images in each: one needing more than ``KARPO_MAX_REQUEST_TOKENS`` tokens over all of
@@ -448,7 +448,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
                  hasher: RequestHasher | None = None, max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS,
-                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES, allow_remote_images: bool = True) -> None:
+                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES, allow_remote_images: bool = False) -> None:
         self.ranks, self.name, self.info = ranks, name, info
         #: The most tokens a request may run over all its sequences (0: no limit).
         self.max_request_tokens = max_request_tokens
@@ -577,7 +577,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18440)
     parser.add_argument("--name", default="karpo-decision")
-    parser.add_argument("--no-remote-images", action="store_true", help="disable fetching HTTP(S) images")
+    parser.add_argument("--allow-remote-images", action="store_true", help="allow fetching HTTP(S) images")
     parser.add_argument("--fp8", action="store_true", help="the decoder projections in FP8")
     parser.add_argument("--graphs", action="store_true", help="CUDA graphs captured at startup")
     parser.add_argument("--triton-attention", action="store_true",
@@ -612,7 +612,7 @@ def main() -> None:
                 "max_request_tokens": max_request_tokens, "max_request_images": max_request_images}
         log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
         server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
-                        max_request_images=max_request_images, allow_remote_images=not args.no_remote_images)
+                        max_request_images=max_request_images, allow_remote_images=args.allow_remote_images)
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
@@ -650,7 +650,7 @@ def main() -> None:
             "max_request_images": max_request_images, "bf16_full_reduction": full_reduction}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
     server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
-                    max_request_images=max_request_images, allow_remote_images=not args.no_remote_images)
+                    max_request_images=max_request_images, allow_remote_images=args.allow_remote_images)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

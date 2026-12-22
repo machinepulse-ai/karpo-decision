@@ -125,7 +125,7 @@ def _download(url: str, limit: int, deadline: float) -> bytes:
                 raise ValueError
             parts = urlsplit(url)
             host, port = parts.hostname, parts.port
-            if not host or parts.username is not None or port == 0:
+            if not host or parts.username is not None:
                 raise ValueError
             try:
                 ipaddress.ip_address(host)
@@ -136,6 +136,8 @@ def _download(url: str, limit: int, deadline: float) -> bytes:
 
         connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         port = connection_type.default_port if port is None else port
+        if port not in (80, 443):
+            raise AssetError("HTTP(S) image downloads require port 80 or 443")
         try:
             target = quote(parts.path or "/", safe="/%:@!$&'()*+,;=")
             if parts.query:

@@ -495,7 +495,7 @@ def test_http_accepts_remote_and_base64_images_in_the_same_request(gemma_encoder
         "assets": {"<receipt>": {"type": "image", "url": remote_url}},
         "questions": {"q": QUESTION_B},
     }
-    httpd, _ = start_server(EncodingDecider(gemma_encoder))
+    httpd, _ = start_server(EncodingDecider(gemma_encoder), allow_remote_images=True)
     try:
         status, result = http_post(httpd, request)
     finally:
@@ -578,7 +578,8 @@ def test_http_checks_image_policy_before_fetching(encoder_fixture, allow_remote_
 
     monkeypatch.setattr(remote_images, "_download", unexpected_download)
     limit = count - 1 if allow_remote_images else count
-    httpd, _ = start_server(EncodingDecider(encoder), max_request_images=limit, allow_remote_images=allow_remote_images)
+    opt_in = {"allow_remote_images": True} if allow_remote_images else {}
+    httpd, _ = start_server(EncodingDecider(encoder), max_request_images=limit, **opt_in)
     try:
         status, result = http_post(httpd, body)
         base64_status, _ = http_post(httpd, {"state": "page", "questions": {"q": QUESTION_B},

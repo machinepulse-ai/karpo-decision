@@ -83,6 +83,7 @@ print(response["answers"])
 
 Every checkpoint reads a screenshot at `state.viewport_screenshot` as an `image_url` part with a
 `data:image/...` or HTTP(S) URL. The `images` list accepts both URL types, plus PIL images or file paths in Python.
+Start the HTTP server with `--allow-remote-images` to use hosted images through the HTTP API.
 The Gemma checkpoints also read images placed where the state or a question refers to them (see TypeSafe System One
 compatibility). Each Gemma image takes up to 560 tokens of `--max-length` plus a few markers.
 
@@ -283,10 +284,10 @@ included:
   `multipart/form-data` body (RFC 7578: CRLF line breaks, no Content-Transfer-Encoding) the `request` JSON part comes
   first and each asset names its part, `{"type": "image", "part": "asset-0"}`.
 - `image_url` parts with a `data:image/...` or HTTP(S) URL anywhere in the state, the instructions or the criteria.
-- HTTP(S) images are downloaded from public IP addresses, including after redirects. Each request has a combined
-  download limit of 32 MiB and a 15-second deadline starting at the first fetch. The server checks the image count
-  before fetching and again after splitting. A failed download returns HTTP 400. Use `--no-remote-images` to
-  disable downloads on the server.
+- The HTTP server fetches hosted images only when started with `--allow-remote-images`. Downloads use public IP
+  addresses on ports 80 and 443, including after redirects. Each request has a combined download limit of 32 MiB
+  and a 15-second deadline starting at the first fetch. The server checks the image count before fetching and again
+  after splitting. A failed download returns HTTP 400.
 - An image sits where it is referenced: in the state text, or in its question's branch, where the shared list of
   questions shows `[image]`; each reference is one copy. `state.viewport_screenshot` (unless it holds an asset key)
   and `images` still come before the state text.

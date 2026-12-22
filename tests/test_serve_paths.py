@@ -137,6 +137,11 @@ def test_the_server_takes_its_longest_sequence_from_max_length():
     assert server.arguments(["--checkpoint", "c", "--max-length", "65536"]).max_length == 65_536
 
 
+def test_the_server_requires_opt_in_for_remote_images():
+    assert not server.arguments(["--checkpoint", "c"]).allow_remote_images
+    assert server.arguments(["--checkpoint", "c", "--allow-remote-images"]).allow_remote_images
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "abc"])
 def test_the_server_refuses_a_max_length_that_is_not_a_positive_integer(value, capsys):
     with pytest.raises(SystemExit):

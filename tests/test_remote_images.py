@@ -27,6 +27,10 @@ def upstream(monkeypatch):
                 self.send_response(302)
                 self.send_header("Location", "http://127.0.0.1/image.png")
                 self.end_headers()
+            elif self.path == "/other-port":
+                self.send_response(302)
+                self.send_header("Location", f"http://{HOST}:8443/image.png")
+                self.end_headers()
             elif self.path == "/loop":
                 self.send_response(302)
                 self.send_header("Location", "/loop")
@@ -50,7 +54,7 @@ def upstream(monkeypatch):
                 with suppress(OSError):
                     self.wfile.write(b"7\r\n chunks\r\n0\r\n\r\n")
             else:
-                assert self.headers["Host"] in (HOST, f"[{PUBLIC_IPV6}]")
+                assert self.headers["Host"] in (HOST, f"{HOST}:443", f"[{PUBLIC_IPV6}]")
                 assert self.path == "/image.png?signature=abc%2Fxyz"
                 self.send_response(200)
                 self.end_headers()
@@ -60,7 +64,10 @@ def upstream(monkeypatch):
         connect_public = remote_images._public_connection
 
         def connect(address, deadline):
-            if address in ((HOST, 80), (PUBLIC_IPV6, 80)):
+            if address[0] == HOST:
+                assert address[1] in (80, 443)
+                return socket.create_connection(httpd.server_address, timeout=2)
+            if address == (PUBLIC_IPV6, 80):
                 return socket.create_connection(httpd.server_address, timeout=2)
             return connect_public(address, deadline)
 
@@ -73,14 +80,30 @@ def upstream(monkeypatch):
             httpd.shutdown()
 
 
-def test_download_follows_relative_redirect_and_keeps_encoded_query(upstream):
+@pytest.mark.parametrize("port_suffix", ["", ":80", ":443"])
+def test_download_follows_relative_redirect_and_keeps_encoded_query(upstream, port_suffix):
     images = remote_images.RemoteImages()
-    assert images.read(upstream + "/redirect") == b"image contents"
+    assert images.read(upstream + port_suffix + "/redirect") == b"image contents"
 
 
 def test_download_rejects_redirect_to_private_address(upstream):
     with pytest.raises(AssetError, match="could not download"):
         remote_images.RemoteImages().read(upstream + "/private")
+
+
+@pytest.mark.parametrize("port", [0, 8080, 8443])
+def test_download_rejects_other_ports_before_connecting(monkeypatch, port):
+    def unexpected_connection(*args):
+        pytest.fail("a disallowed port must be rejected before connecting")
+
+    monkeypatch.setattr(remote_images, "_public_connection", unexpected_connection)
+    with pytest.raises(AssetError, match="require port 80 or 443"):
+        remote_images.RemoteImages().read(f"https://{HOST}:{port}/image.png")
+
+
+def test_download_rechecks_port_after_a_redirect(upstream):
+    with pytest.raises(AssetError, match="require port 80 or 443"):
+        remote_images.RemoteImages().read(upstream + "/other-port")
 
 
 def test_download_enforces_byte_limit_without_content_length(upstream, monkeypatch):

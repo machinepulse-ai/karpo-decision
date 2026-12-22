@@ -81,10 +81,23 @@ response = decider.decide({
 print(response["answers"])
 ```
 
-Every checkpoint also reads images: a screenshot at `state.viewport_screenshot`, as an `image_url` part with a
-`data:image/...` URL, and more at `images` (data URLs; in Python also PIL images or file paths). The Gemma checkpoints
-also read images placed where the state or a question refers to them (see TypeSafe System One compatibility); each of
-their images takes up to 560 tokens of `--max-length` plus a few markers.
+Every checkpoint reads a screenshot at `state.viewport_screenshot` as an `image_url` part with a
+`data:image/...` or HTTP(S) URL. The `images` list accepts both URL types, plus PIL images or file paths in Python.
+Start the HTTP server with `--allow-remote-images` to use hosted images through the HTTP API.
+The Gemma checkpoints also read images placed where the state or a question refers to them (see TypeSafe System One
+compatibility). Each Gemma image takes up to 560 tokens of `--max-length` plus a few markers.
+
+```json
+{
+  "state": {
+    "viewport_screenshot": {
+      "type": "image_url",
+      "image_url": {"url": "https://example.com/images/checkout.png"}
+    }
+  },
+  "questions": {"checkout": {"type": "noul", "instructions": "Is the checkout button visible?"}}
+}
+```
 
 ### Apple Silicon (MLX)
 
@@ -265,11 +278,16 @@ the stored `weights` (`bf16`, `fp8`, `nvfp4` or `nvfp4-fp8`) and, for NVFP4, the
 The server reads requests the way TypeSafe's System One API takes them, those of its Python SDK (`typesafe-sdk`)
 included:
 
-- `assets`: images by key, `{"<key>": {"type": "image", "format": "png", "data_base64": "..."}}`, the key written in a
-  string of the state, of a question's `instructions` or of its `criteria`, whole or inside text. In a
+- Define images in `assets` by key, as in `{"<key>": {"type": "image", "format": "png", "data_base64": "..."}}`.
+  Reference the key in the state or in a question's `instructions` or `criteria`. For a hosted image, use
+  `{"<key>": {"type": "image", "url": "https://example.com/image.png"}}`. In a
   `multipart/form-data` body (RFC 7578: CRLF line breaks, no Content-Transfer-Encoding) the `request` JSON part comes
   first and each asset names its part, `{"type": "image", "part": "asset-0"}`.
-- `image_url` parts with a `data:image/...` URL anywhere in the state, the instructions or the criteria.
+- `image_url` parts with a `data:image/...` or HTTP(S) URL anywhere in the state, the instructions or the criteria.
+- The HTTP server fetches hosted images only when started with `--allow-remote-images`. Downloads use public IP
+  addresses on ports 80 and 443, including after redirects. Each request has a combined download limit of 32 MiB
+  and a 15-second deadline starting at the first fetch. The server checks the image count before fetching and again
+  after splitting. A failed download returns HTTP 400.
 - An image sits where it is referenced: in the state text, or in its question's branch, where the shared list of
   questions shows `[image]`; each reference is one copy. `state.viewport_screenshot` (unless it holds an asset key)
   and `images` still come before the state text.
@@ -280,8 +298,8 @@ included:
 
 Unlike TypeSafe's API, image sizes are not checked (each image is scaled to up to 560 tokens) and there are no `box`
 questions. Placed images need a Gemma checkpoint (31B, 12B): the Qwen3.5 checkpoints read only the screenshot and
-`images` (400). In Python, `Decider.decide` takes `assets` (with `data_base64`, or `data` as bytes) and image parts the
-same way.
+`images` (400). In Python, `Decider.decide` accepts the same image parts and `assets` with `data_base64`, `url`, or
+`data` as bytes.
 
 ## Decision Index
 

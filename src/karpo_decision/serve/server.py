@@ -4,11 +4,11 @@
 
 Rank 0 serves ``POST /v1/systemone`` (``{"state", "questions"}`` in, ``{"id", "model", "answers", "usage"}`` out) and
 ``GET /healthz``, on loopback by default (no TLS or keys of its own). Images come as TypeSafe's System One sends them
-(``assets`` referenced from the state, instructions or criteria, as base64 or as the parts of a multipart/form-data
-body after its ``request`` JSON part), as ``image_url`` parts with data URLs anywhere in those, or as the legacy
-screenshot at ``state.viewport_screenshot`` and ``images`` (data URLs). A body may be compressed with one
-Content-Encoding (gzip, x-gzip or zstd) and is at most ``MAX_BODY_BYTES`` compressed and decompressed (413; another
-encoding 415). Rank 0 encodes each request, so one outside the contract or with a question too long for the model gets
+(``assets`` referenced from the state, instructions or criteria, as base64, HTTP(S) URLs or multipart/form-data
+parts), as ``image_url`` parts anywhere in those, or as the legacy screenshot at ``state.viewport_screenshot`` and
+``images`` (data or HTTP(S) URLs). Fetching HTTP(S) images requires ``--allow-remote-images``. A body may be compressed
+with one Content-Encoding (gzip, x-gzip or zstd) and is at most ``MAX_BODY_BYTES`` compressed and decompressed
+(413; another encoding 415). Rank 0 encodes each request, so one outside the contract or too long for the model gets
 422, and a body, image or asset it cannot read gets 400, without reaching the other ranks; an image is read there from
 its header only, and one whose pixels then do not decode gets 400 from the rank that runs it. A request split into
 sequences repeats its state and images in each: one needing more than ``KARPO_MAX_REQUEST_TOKENS`` tokens over all of
@@ -57,6 +57,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -79,7 +80,16 @@ from ..encoding import Encoded, ImageError, LengthError
 from ..families.gemma.triton_attention import enable as enable_attention
 from ..families.qwen import MODEL_TYPE as QWEN
 from ..prequantized import BF16, kernels
-from ..protocol import ASSETS, IMAGE_DATA_URL, IMAGE_URL, VIEWPORT_SCREENSHOT, Request, RequestError, images_of
+from ..protocol import (
+    ASSETS,
+    IMAGE_DATA_URL,
+    IMAGE_URL,
+    VIEWPORT_SCREENSHOT,
+    Request,
+    RequestError,
+    images_of,
+    is_image_url,
+)
 from ..templates import BLOCKS, template
 from . import graphs, qwen_fp8, qwen_graphs, wire
 from .fp8 import quantize
@@ -266,10 +276,10 @@ def read_body(body: Any, parts: Mapping[str, bytes]) -> Request:
 
 
 def check_images(request: Request) -> None:
-    """Legacy images come inline, a data URL each: a path would read the server's own files."""
+    """Legacy images in HTTP requests must be data or HTTP(S) URLs."""
     for image in images_of(request)[1]:
-        if not (isinstance(image, str) and image.startswith(IMAGE_DATA_URL)):
-            raise AssetError("an image must be a data:image/... URL")
+        if not is_image_url(image):
+            raise AssetError("an image must be a data:image/... or HTTP(S) URL")
 
 
 def connected(connection: socket.socket) -> bool:
@@ -388,7 +398,13 @@ class Ranks:
         try:
             if slot == 0:
                 return self.runner.run(questions, plan, ticket), 0.0
-            (response, error), shared = self.channels[slot - 1].call((questions, plan), ticket)
+            # Hash logging runs on rank 0. Other ranks only need the prepared joint-layout image tensors.
+            worker_plan = [
+                replace(part, image_sources=None)
+                if isinstance(part, Encoded) and part.image_sources is not None else part
+                for part in plan
+            ]
+            (response, error), shared = self.channels[slot - 1].call((questions, worker_plan), ticket)
             if error:
                 name, message = error
                 if name == ImageError.__name__:  # an image of the request does not decode: its fault, a 400
@@ -432,12 +448,13 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
                  hasher: RequestHasher | None = None, max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS,
-                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES) -> None:
+                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES, allow_remote_images: bool = False) -> None:
         self.ranks, self.name, self.info = ranks, name, info
         #: The most tokens a request may run over all its sequences (0: no limit).
         self.max_request_tokens = max_request_tokens
         #: The most images a request may read over all its sequences (0: no limit).
         self.max_request_images = max_request_images
+        self.allow_remote_images = allow_remote_images
         #: Opt-in request/prefix hasher (``None`` when ``KARPO_LOG_HASH_SALT`` is unset, empty or whitespace-only).
         self.hasher: RequestHasher | None = RequestHasher.from_env() if hasher is None else hasher
         super().__init__(address, Handler)
@@ -495,7 +512,8 @@ class Handler(BaseHTTPRequestHandler):
             request = read_body(json.loads(raw), parts)
             encoding = time.perf_counter()
             check_images(request)
-            plan = decider.plan(request)
+            plan = decider.plan(request, max_images=self.server.max_request_images,
+                                allow_remote_images=self.server.allow_remote_images)
         except wire.TooLarge as error:
             return self._error(413, str(error))
         except wire.UnsupportedEncoding as error:
@@ -560,6 +578,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18440)
     parser.add_argument("--name", default="karpo-decision")
+    parser.add_argument("--allow-remote-images", action="store_true", help="allow fetching HTTP(S) images")
     parser.add_argument("--fp8", action="store_true", help="the decoder projections in FP8")
     parser.add_argument("--graphs", action="store_true", help="CUDA graphs captured at startup")
     parser.add_argument("--triton-attention", action="store_true",
@@ -594,7 +613,7 @@ def main() -> None:
                 "max_request_tokens": max_request_tokens, "max_request_images": max_request_images}
         log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
         server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
-                        max_request_images=max_request_images)
+                        max_request_images=max_request_images, allow_remote_images=args.allow_remote_images)
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
@@ -632,7 +651,7 @@ def main() -> None:
             "max_request_images": max_request_images, "bf16_full_reduction": full_reduction}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
     server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
-                    max_request_images=max_request_images)
+                    max_request_images=max_request_images, allow_remote_images=args.allow_remote_images)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

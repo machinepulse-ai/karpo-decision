@@ -18,6 +18,7 @@ import pybase64
 import torch
 
 from .protocol import IMAGE_DATA_URL, Question, Request, describe, images_of, options, validate
+from .remote_images import RemoteImages
 from .templates import BLOCKS, Template
 
 #: Fullwidth brackets that replace ``<`` and ``>`` of special and added tokens found in request text, so text can never
@@ -40,6 +41,11 @@ class PlacementError(ValueError):
 
 class ImageError(ValueError):
     """An image whose header reads (``image_size``) and whose pixels do not decode: truncated or corrupt data."""
+
+
+def check_image_count(count: int, limit: int) -> None:
+    if limit and count > limit:
+        raise LengthError(f"the request needs {count} images; the limit is {limit}")
 
 
 @dataclass(frozen=True)
@@ -76,6 +82,8 @@ class Encoded:
     #: Block layouts with images: leading entries of ``images`` belonging to the shared block (repeated in each
     #: sequence on overflow), so multi-sequence plans do not count shared images more than once.
     shared_images: int = 0
+    #: Joint layouts with remote images: their sources in request order, with URLs replaced by the downloaded bytes.
+    image_sources: tuple[Any, ...] | None = None
 
     @property
     def length(self) -> int:
@@ -212,10 +220,15 @@ class Encoder:
             return (ts, te)
         return None
 
-    def encode(self, request: Request) -> Encoded:
+    def encode(self, request: Request, *, remote: RemoteImages | None = None) -> Encoded:
         """One (validated) request as a single sequence."""
         state, raw_images = images_of(request)
-        images = [open_image(value) for value in raw_images]
+        remote = remote if remote is not None else RemoteImages()
+        sources, images = [], []
+        for value in raw_images:
+            source, image = remote.open(value, open_image)
+            images.append(image)
+            sources.append(source)
         questions = list(request["questions"].values())
         text, char_start, char_end = self._prompt(state, questions, len(images))
         batch = None
@@ -237,7 +250,8 @@ class Encoder:
         return Encoded(keys=tuple(request["questions"]), counts=tuple(len(options(q)[0]) for q in questions),
                        input_ids=ids, markers=markers, mm_token_type_ids=mm_1d,
                        pixel_values=inputs.get("pixel_values"), image_grid_thw=inputs.get("image_grid_thw"),
-                       state_span=state_span, state_text=(text, char_start, char_end, len(images)) if images else None)
+                       state_span=state_span, state_text=(text, char_start, char_end, len(images)) if images else None,
+                       image_sources=tuple(sources) if remote.downloads else None)
 
     def with_state_span(self, encoded: Encoded) -> Encoded:
         """``encoded`` with its ``state_span`` found, for one encoded with images (``Encoded.state_text``)."""
@@ -247,19 +261,24 @@ class Encoder:
         span = self._state_span(text, char_start, char_end, None, encoded.input_ids, encoded.mm_token_type_ids, images)
         return replace(encoded, state_span=span, state_text=None)
 
-    def plan(self, request: Request, max_length: int | None) -> list[Encoded]:
+    def plan(self, request: Request, max_length: int | None, *, max_images: int = 0,
+             allow_remote_images: bool = True) -> list[Encoded]:
         """The request as one sequence, its questions halved until every part fits ``max_length`` (a block template's
         layout: ``blocks.BlockLayout.plan``)."""
         validate(request, len(self.codes))
         if self.blocks is not None:
-            return self.blocks.plan(request, max_length)
+            return self.blocks.plan(request, max_length, max_images=max_images, allow_remote_images=allow_remote_images)
         from .assets import places_images
 
         if places_images(request):
             raise PlacementError("this checkpoint reads images at state.viewport_screenshot and images only")
 
+        if max_images:
+            check_image_count(len(images_of(request)[1]), max_images)
+        remote = RemoteImages(allow=allow_remote_images)
+
         def split(items: list[tuple[str, Question]]) -> list[Encoded]:
-            encoded = self.encode({**request, "questions": dict(items)})
+            encoded = self.encode({**request, "questions": dict(items)}, remote=remote)
             if max_length is None or encoded.length <= max_length:
                 return [encoded]
             if len(items) == 1:

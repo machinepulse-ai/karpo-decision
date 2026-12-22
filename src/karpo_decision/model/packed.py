@@ -11,6 +11,7 @@ runs the layers with the training run's recompute policy. The module tree stays 
 from __future__ import annotations
 
 import contextlib
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from types import MethodType
@@ -131,7 +132,7 @@ def _selective() -> Any:
     return create_selective_checkpoint_contexts(policy)
 
 
-class PackedLayers(torch.nn.Module):
+class PackedLayers(torch.nn.Module, ABC):
     """The decoder layers' ``packed_forward`` methods and the recompute policy of the layers that run on every token.
 
     ``recompute``: "layer" recomputes whole layers in backward (every ``checkpoint_every``-th, or all but every
@@ -161,9 +162,11 @@ class PackedLayers(torch.nn.Module):
         for layer in self.layers:
             layer.packed_forward = MethodType(self._packed_layer, layer)
 
+    @abstractmethod
     def layer(self, layer: Any, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, p: Pack) -> torch.Tensor:
         raise NotImplementedError
 
+    @abstractmethod
     def last_layer_at_markers(self, layer: Any, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                               p: Pack) -> torch.Tensor:
         raise NotImplementedError

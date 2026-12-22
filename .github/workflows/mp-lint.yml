@@ -1,0 +1,32 @@
+name: mp-lint
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mp-lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  mp-lint:
+    name: mp-lint Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Run mp-lint
+        uses: machinepulse-ai/mp-lint@e1f33e64db3d1c5e089659d70cf670b5e46d668d # v0.2.3
+        with:
+          base_ref: HEAD^1
+          mp_lint_version: v0.2.3
+          require_ast_grep: 'true'
+          enable_judge: 'false'

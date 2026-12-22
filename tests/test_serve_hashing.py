@@ -504,6 +504,26 @@ def test_http_accepts_remote_and_base64_images_in_the_same_request(gemma_encoder
     assert downloads == [remote_url]
 
 
+def test_joint_images_are_decoded_before_downloading_later_images(qwen_joint_encoder, monkeypatch):
+    raw = make_png()
+    urls = ["https://images.example.com/first.png", "https://images.example.com/second.png"]
+    downloads = []
+
+    def download(url, limit):
+        downloads.append(url)
+        return raw
+
+    monkeypatch.setattr(remote_images, "_download", download)
+    body = {"state": "checkout", "questions": {"q": QUESTION_B}}
+    with pytest.raises(ValueError):
+        qwen_joint_encoder.plan({**body, "images": ["data:image/png;base64,%%%", *urls]}, None)
+    assert downloads == []
+
+    (part,) = qwen_joint_encoder.plan({**body, "images": [data_url(raw), *urls]}, None)
+    assert downloads == urls
+    assert part.pixel_values.shape[0] == 3
+
+
 def test_joint_overflow_hashes_the_downloaded_image_once(qwen_joint_encoder, monkeypatch):
     raw = make_png()
     remote_url = "https://images.example.com/checkout.png"

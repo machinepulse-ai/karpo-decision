@@ -57,6 +57,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -397,7 +398,13 @@ class Ranks:
         try:
             if slot == 0:
                 return self.runner.run(questions, plan, ticket), 0.0
-            (response, error), shared = self.channels[slot - 1].call((questions, plan), ticket)
+            # Hash logging runs on rank 0. Other ranks only need the prepared joint-layout image tensors.
+            worker_plan = [
+                replace(part, image_sources=None)
+                if isinstance(part, Encoded) and part.image_sources is not None else part
+                for part in plan
+            ]
+            (response, error), shared = self.channels[slot - 1].call((questions, worker_plan), ticket)
             if error:
                 name, message = error
                 if name == ImageError.__name__:  # an image of the request does not decode: its fault, a 400

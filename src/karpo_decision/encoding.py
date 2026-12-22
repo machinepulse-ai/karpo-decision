@@ -219,8 +219,11 @@ class Encoder:
         """One (validated) request as a single sequence."""
         state, raw_images = images_of(request)
         remote = remote if remote is not None else RemoteImages()
-        sources = tuple(remote.read(value) for value in raw_images)
-        images = [open_image(value) for value in sources]
+        sources, images = [], []
+        for value in raw_images:
+            source = remote.read(value)
+            images.append(open_image(source))
+            sources.append(source)
         questions = list(request["questions"].values())
         text, char_start, char_end = self._prompt(state, questions, len(images))
         batch = None
@@ -243,7 +246,7 @@ class Encoder:
                        input_ids=ids, markers=markers, mm_token_type_ids=mm_1d,
                        pixel_values=inputs.get("pixel_values"), image_grid_thw=inputs.get("image_grid_thw"),
                        state_span=state_span, state_text=(text, char_start, char_end, len(images)) if images else None,
-                       image_sources=sources if remote.downloads else None)
+                       image_sources=tuple(sources) if remote.downloads else None)
 
     def with_state_span(self, encoded: Encoded) -> Encoded:
         """``encoded`` with its ``state_span`` found, for one encoded with images (``Encoded.state_text``)."""

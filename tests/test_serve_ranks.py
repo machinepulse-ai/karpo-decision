@@ -9,8 +9,9 @@ import time
 import types
 
 import pytest
+import torch
 
-from karpo_decision.encoding import ImageError
+from karpo_decision.encoding import Encoded, ImageError
 from karpo_decision.serve import server
 
 LOOPBACK = "127.0.0.1"
@@ -65,6 +66,26 @@ def test_requests_go_to_rank_0_and_to_the_other_ranks_in_turn():
     assert ranks.run({"a": 1}, ["plan"]) == ({"by": "rank 0", "questions": {"a": 1}, "plan": ["plan"]}, 0.0)
     assert ranks.run({"b": 2}, ["plan"]) == ({"by": "rank 1", "questions": {"b": 2}}, 1.5)
     assert runner.ran == [{"a": 1}] and channel.sent == [({"b": 2}, ["plan"])] and ranks.busy == [0, 0]
+
+
+def test_only_rank_zero_keeps_joint_image_sources():
+    channel = FakeChannel("rank 1")
+    ranks = server.Ranks(FakeRunner(), [channel])
+    pixels = torch.ones((2, 4))
+    sources = (b"downloaded image", "data:image/png;base64,AA==")
+    plan = [
+        Encoded(keys=(key,), counts=(2,), input_ids=torch.arange(3), markers=torch.tensor([2]),
+                pixel_values=pixels, image_sources=sources)
+        for key in ("a", "b")
+    ]
+
+    ranks.run({}, plan)  # rank 0
+    ranks.run({}, plan)  # rank 1
+
+    _, sent_plan = channel.sent[0]
+    assert [part.keys for part in sent_plan] == [("a",), ("b",)]
+    assert all(part.image_sources is None and part.pixel_values is pixels for part in sent_plan)
+    assert all(part.image_sources is sources for part in plan)
 
 
 def test_a_request_takes_its_ticket_to_the_rank_it_waits_for():

@@ -173,15 +173,18 @@ class BlockLayout:
             ids += self.open + [label] + self.close + self.text(text, reader) + self.newline
         return ids + self.tail
 
-    def plan(self, request: Request, max_length: int | None) -> list[Any]:
+    def plan(self, request: Request, max_length: int | None, *, max_images: int = 0,
+             allow_remote_images: bool = True) -> list[Any]:
         from .assets import resolve
-        from .encoding import Encoded, LengthError, TextOnlyError
+        from .encoding import Encoded, LengthError, TextOnlyError, check_image_count
 
         resolved = resolve(request, max_length // MIN_IMAGE_IDS if max_length else None)
+        if max_images:
+            check_image_count(resolved.image_count(), max_images)
         vision = getattr(self.encoder.processor, "vision", None)
         if vision is None and (resolved.legacy or resolved.inline):
             raise TextOnlyError("this checkpoint reads text only")
-        remote = RemoteImages()
+        remote = RemoteImages(allow=allow_remote_images)
 
         def measure(value: Any) -> Any:
             return vision.measure(remote.read(value))

@@ -27,7 +27,7 @@ IMAGES = {"gallery": [33, 32], "album": [32, 32]}
 
 
 class FakeDecider:
-    def plan(self, request):
+    def plan(self, request, **image_limits):
         validate(request)
         resolve(request)
         if "long" in request["questions"]:

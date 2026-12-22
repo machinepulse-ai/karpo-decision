@@ -22,7 +22,7 @@ ANSWERS = {"open": {"type": "noul", "noul": 0.75},
 
 
 class Decider:
-    def plan(self, request):
+    def plan(self, request, **image_limits):
         validate(request)
         self.seen, self.resolved = request, resolve(request)
         return [types.SimpleNamespace(length=600, images=None)]

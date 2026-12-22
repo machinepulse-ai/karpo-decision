@@ -28,8 +28,10 @@ from .protocol import (
     URL,
     Question,
     Request,
+    describe,
     images_of,
     is_image_url,
+    options,
 )
 
 #: Around a sentinel: Unicode private-use characters, which JSON rendering and the escaping leave as they are.
@@ -59,6 +61,16 @@ class Resolved:
             return [text]
         return [int(p) if odd else p for odd, p in ((i % 2, p) for i, p in enumerate(self.pattern.split(text)))
                 if odd or p]
+
+    def image_count(self) -> int:
+        """The minimum image count before splitting, using the same fields the block layout renders."""
+        if self.pattern is None:
+            return len(self.legacy)
+        texts = [describe(self.state)]
+        for question in self.questions.values():
+            texts.append(describe(question.get("instructions") or ""))
+            texts.extend(options(question)[1])
+        return len(self.legacy) + sum(1 for text in texts for _ in self.pattern.finditer(text))
 
 
 class _Finder:

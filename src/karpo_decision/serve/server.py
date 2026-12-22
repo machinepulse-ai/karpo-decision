@@ -448,12 +448,13 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], ranks: Ranks, name: str, info: dict[str, Any],
                  hasher: RequestHasher | None = None, max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS,
-                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES) -> None:
+                 max_request_images: int = DEFAULT_MAX_REQUEST_IMAGES, allow_remote_images: bool = True) -> None:
         self.ranks, self.name, self.info = ranks, name, info
         #: The most tokens a request may run over all its sequences (0: no limit).
         self.max_request_tokens = max_request_tokens
         #: The most images a request may read over all its sequences (0: no limit).
         self.max_request_images = max_request_images
+        self.allow_remote_images = allow_remote_images
         #: Opt-in request/prefix hasher (``None`` when ``KARPO_LOG_HASH_SALT`` is unset, empty or whitespace-only).
         self.hasher: RequestHasher | None = RequestHasher.from_env() if hasher is None else hasher
         super().__init__(address, Handler)
@@ -510,7 +511,8 @@ class Handler(BaseHTTPRequestHandler):
             request = read_body(json.loads(raw), parts)
             encoding = time.perf_counter()
             check_images(request)
-            plan = decider.plan(request)
+            plan = decider.plan(request, max_images=self.server.max_request_images,
+                                allow_remote_images=self.server.allow_remote_images)
         except wire.TooLarge as error:
             return self._error(413, str(error))
         except wire.UnsupportedEncoding as error:
@@ -575,6 +577,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18440)
     parser.add_argument("--name", default="karpo-decision")
+    parser.add_argument("--no-remote-images", action="store_true", help="disable fetching HTTP(S) images")
     parser.add_argument("--fp8", action="store_true", help="the decoder projections in FP8")
     parser.add_argument("--graphs", action="store_true", help="CUDA graphs captured at startup")
     parser.add_argument("--triton-attention", action="store_true",
@@ -609,7 +612,7 @@ def main() -> None:
                 "max_request_tokens": max_request_tokens, "max_request_images": max_request_images}
         log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
         server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
-                        max_request_images=max_request_images)
+                        max_request_images=max_request_images, allow_remote_images=not args.no_remote_images)
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
@@ -647,7 +650,7 @@ def main() -> None:
             "max_request_images": max_request_images, "bf16_full_reduction": full_reduction}
     log(event="loaded", seconds=round(loaded - started), warmup_seconds=round(time.time() - loaded, 1), **info)
     server = Server((args.host, args.port), ranks, args.name, info, max_request_tokens=max_request_tokens,
-                    max_request_images=max_request_images)
+                    max_request_images=max_request_images, allow_remote_images=not args.no_remote_images)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

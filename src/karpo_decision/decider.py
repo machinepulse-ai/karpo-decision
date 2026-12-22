@@ -97,10 +97,12 @@ class Decider:
 
     # ---------------------------------------------------------------- public API
 
-    def plan(self, request: Request) -> list[Encoded]:
+    def plan(self, request: Request, *, max_images: int = 0, allow_remote_images: bool = True) -> list[Encoded]:
         """The sequences ``decide`` runs for a request: one, or parts of its questions when it is longer than
-        ``max_length``. Raises ``RequestError`` outside the contract and ``LengthError`` when a question cannot fit."""
-        return self.encoder.plan(request, self.max_length)
+        ``max_length``. A nonzero ``max_images`` caps the image placements before splitting.
+        Raises ``RequestError`` outside the contract and ``LengthError`` when a limit is exceeded."""
+        return self.encoder.plan(request, self.max_length, max_images=max_images,
+                                 allow_remote_images=allow_remote_images)
 
     def prepare(self, plan: list[Encoded]) -> list[Encoded]:
         """``plan`` with the pixels of the images its first pack reads (``Vision.read``), the rest left to their own

@@ -35,7 +35,7 @@ class Decider:
         self.gate, self.running = threading.Event(), threading.Event()
         self.prepared, self.ran = [], []
 
-    def plan(self, request):
+    def plan(self, request, **image_limits):
         return [types.SimpleNamespace(key=key, length=TOKENS.get(key, 7),
                                       images=(None,) * IMAGES[key] if key in IMAGES else None)
                 for key in request["questions"]]

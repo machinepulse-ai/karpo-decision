@@ -20,7 +20,7 @@ from PIL import Image, PngImagePlugin
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
-from karpo_decision import remote_images
+from karpo_decision import encoding, remote_images
 from karpo_decision.codes import candidates
 from karpo_decision.encoding import Encoded, Encoder, image_bytes, image_size
 from karpo_decision.families.gemma.vision import ImageTokens, PlannedImage
@@ -221,8 +221,8 @@ class EncodingDecider:
         self.encoder = encoder
         self.max_length = max_length
 
-    def plan(self, request: dict[str, Any]) -> list[Encoded]:
-        return self.encoder.plan(request, self.max_length)
+    def plan(self, request: dict[str, Any], **image_limits: Any) -> list[Encoded]:
+        return self.encoder.plan(request, self.max_length, **image_limits)
 
     def prepare(self, plan: list[Encoded]) -> list[Encoded]:
         return plan
@@ -235,10 +235,11 @@ class EncodingDecider:
         }
 
 
-def start_server(decider: EncodingDecider, hasher: RequestHasher | None = None) -> tuple[server.Server, Any]:
+def start_server(decider: EncodingDecider, hasher: RequestHasher | None = None,
+                 **limits: Any) -> tuple[server.Server, Any]:
     runner = server.Runner(decider, torch.device("cpu"))
     ranks = server.Ranks(runner, [])
-    httpd = server.Server(("127.0.0.1", 0), ranks, "test-model", {}, hasher=hasher)
+    httpd = server.Server(("127.0.0.1", 0), ranks, "test-model", {}, hasher=hasher, **limits)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, runner
 
@@ -483,7 +484,7 @@ def test_http_accepts_remote_and_base64_images_in_the_same_request(gemma_encoder
     local_url = data_url(raw)
     downloads = []
 
-    def download(url, limit):
+    def download(url, limit, deadline):
         downloads.append(url)
         return raw
 
@@ -509,7 +510,7 @@ def test_joint_images_are_decoded_before_downloading_later_images(qwen_joint_enc
     urls = ["https://images.example.com/first.png", "https://images.example.com/second.png"]
     downloads = []
 
-    def download(url, limit):
+    def download(url, limit, deadline):
         downloads.append(url)
         return raw
 
@@ -528,22 +529,70 @@ def test_joint_overflow_hashes_the_downloaded_image_once(qwen_joint_encoder, mon
     raw = make_png()
     remote_url = "https://images.example.com/checkout.png"
     downloads = []
+    deadlines = []
 
-    def download(url, limit):
+    def download(url, limit, deadline):
         downloads.append(url)
+        deadlines.append(deadline)
         return raw
 
     monkeypatch.setattr(remote_images, "_download", download)
-    request = {"state": "checkout", "questions": {"q1": QUESTION_A, "q2": QUESTION_B}, "images": [data_url(raw)]}
+    request = {"state": "checkout", "questions": {"q1": QUESTION_A, "q2": QUESTION_B}, "images": [data_url(raw)] * 3}
     whole = qwen_joint_encoder.plan(request, None)
     limit = whole[0].length - 1
     base64_plan = qwen_joint_encoder.plan(request, limit)
-    remote_request = {**request, "images": [remote_url]}
+    decoded = []
+    open_image = encoding.open_image
+
+    def decode(value):
+        decoded.append(value)
+        return open_image(value)
+
+    monkeypatch.setattr(encoding, "open_image", decode)
+    second_url = "https://images.example.com/copy.png"
+    remote_request = {**request, "images": [remote_url, second_url, remote_url]}
     remote_plan = qwen_joint_encoder.plan(remote_request, limit)
     assert len(remote_plan) == len(base64_plan) == 2
     hasher = RequestHasher("remote-img")
     assert hasher.hash_request(remote_plan, remote_request) == hasher.hash_request(base64_plan, request)
-    assert downloads == [remote_url]
+    assert downloads == [remote_url, second_url]
+    assert decoded == [raw]
+    assert len(set(deadlines)) == 1
+
+
+@pytest.mark.parametrize("encoder_fixture", ["qwen_joint_encoder", "gemma_encoder"])
+@pytest.mark.parametrize("allow_remote_images", [True, False])
+def test_http_checks_image_policy_before_fetching(encoder_fixture, allow_remote_images, request, monkeypatch):
+    encoder = request.getfixturevalue(encoder_fixture)
+    url = "https://images.example.com/screenshot.png"
+    part = {"type": "image_url", "image_url": {"url": url}}
+    body = {"state": {"viewport_screenshot": part}, "images": [data_url(make_png())], "questions": {"q": QUESTION_B}}
+    if encoder_fixture == "gemma_encoder":
+        body["state"]["receipt"] = "<receipt>"
+        body["assets"] = {"<receipt>": {"type": "image", "url": url}}
+        body["questions"]["q"] = {**QUESTION_B, "criteria": {"true": part}}
+    count = 2 if encoder_fixture == "qwen_joint_encoder" else 4
+
+    def unexpected_download(*args):
+        pytest.fail("request must be rejected before any download")
+
+    monkeypatch.setattr(remote_images, "_download", unexpected_download)
+    limit = count - 1 if allow_remote_images else count
+    httpd, _ = start_server(EncodingDecider(encoder), max_request_images=limit, allow_remote_images=allow_remote_images)
+    try:
+        status, result = http_post(httpd, body)
+        base64_status, _ = http_post(httpd, {"state": "page", "questions": {"q": QUESTION_B},
+                                           "images": [data_url(make_png())]})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert base64_status == 200
+    if allow_remote_images:
+        assert status == 422
+        assert result["error"]["message"] == f"the request needs {count} images; the limit is {limit}"
+    else:
+        assert status == 400
+        assert "downloads are disabled" in result["error"]["message"]
 
 
 def test_blocks_images_populate_img_h_and_alter_req_h(gemma_encoder: Encoder) -> None:

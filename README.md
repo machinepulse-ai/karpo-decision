@@ -283,8 +283,10 @@ included:
   `multipart/form-data` body (RFC 7578: CRLF line breaks, no Content-Transfer-Encoding) the `request` JSON part comes
   first and each asset names its part, `{"type": "image", "part": "asset-0"}`.
 - `image_url` parts with a `data:image/...` or HTTP(S) URL anywhere in the state, the instructions or the criteria.
-- HTTP(S) images are downloaded from public IP addresses, including after redirects, with a combined download limit
-  of 32 MiB per request. A failed download returns HTTP 400.
+- HTTP(S) images are downloaded from public IP addresses, including after redirects. Each request has a combined
+  download limit of 32 MiB and a 15-second deadline starting at the first fetch. The server checks the image count
+  before fetching and again after splitting. A failed download returns HTTP 400. Use `--no-remote-images` to
+  disable downloads on the server.
 - An image sits where it is referenced: in the state text, or in its question's branch, where the shared list of
   questions shows `[image]`; each reference is one copy. `state.viewport_screenshot` (unless it holds an asset key)
   and `images` still come before the state text.

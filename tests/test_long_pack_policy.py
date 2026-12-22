@@ -3,6 +3,7 @@ keeps, spread evenly, the others recomputed whole; a pack at or below it, and ev
 them all. The choice follows the pack, not the layer index alone."""
 import types
 
+import pytest
 import torch
 
 from karpo_decision.model import packed as mp
@@ -11,6 +12,9 @@ from karpo_decision.model import packed as mp
 class Layers(mp.PackedLayers):
     def layer(self, layer, h, cos, sin, p):
         return h
+
+    def last_layer_at_markers(self, layer, h, cos, sin, p):
+        return h[:, p.markers]
 
 
 def policies(monkeypatch, tokens, long_tokens=100, keep_every=1):
@@ -43,3 +47,21 @@ def test_the_share_is_of_the_layers_keep_every_keeps(monkeypatch):
 
 def test_without_long_tokens_every_pack_the_same(monkeypatch):
     assert policies(monkeypatch, 10_000, long_tokens=0) == ["kept"] * 6
+
+
+def test_packed_layers_requires_subclass_implementations():
+    with pytest.raises(TypeError):
+        mp.PackedLayers([torch.nn.Identity()])
+
+    class OnlyLayer(mp.PackedLayers):
+        def layer(self, layer, h, cos, sin, p):
+            return h
+
+    class OnlyLastLayer(mp.PackedLayers):
+        def last_layer_at_markers(self, layer, h, cos, sin, p):
+            return h[:, p.markers]
+
+    with pytest.raises(TypeError):
+        OnlyLayer([torch.nn.Identity()])
+    with pytest.raises(TypeError):
+        OnlyLastLayer([torch.nn.Identity()])

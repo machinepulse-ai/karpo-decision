@@ -449,6 +449,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 60
     server: Server
 
+    # lint-exception: hollow-stub-body reason: suppresses BaseHTTPRequestHandler stderr logs (Handler logs JSON)
     def log_message(self, format: str, *args: Any) -> None:
         pass
 

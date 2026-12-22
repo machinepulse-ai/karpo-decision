@@ -19,6 +19,9 @@ class Layers(mp.PackedLayers):
     def layer(self, layer, h, cos, sin, p):
         return layer.step(h, sin)
 
+    def last_layer_at_markers(self, layer, h, cos, sin, p):
+        return layer.step(h, sin)[:, p.markers]
+
 
 def test_selective_recompute_gives_the_same_gradients_as_keeping_everything():
     torch.manual_seed(0)

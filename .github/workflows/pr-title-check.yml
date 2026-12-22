@@ -1,0 +1,167 @@
+name: PR Title Check
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: pr-title-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate PR title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          ALLOWED_TYPES = (
+              "feat",
+              "fix",
+              "perf",
+              "refactor",
+              "docs",
+              "style",
+              "test",
+              "build",
+              "ci",
+              "chore",
+              "revert",
+          )
+          MIN_SUBJECT_LEN = 10
+          MAX_SUBJECT_LEN = 100
+
+          SCOPE_SEGMENT = r"[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?"
+          SCOPE_RE = re.compile(rf"^{SCOPE_SEGMENT}(?:,{SCOPE_SEGMENT})*$")
+          HEADER_PREFIX_RE = re.compile(
+              r"^(?P<type>[A-Za-z0-9_-]+)(?:\((?P<scope>[^)]*)\))?(?P<bang>!)?$"
+          )
+          FULL_TITLE_RE = re.compile(
+              rf"^(?:{'|'.join(ALLOWED_TYPES)})\({SCOPE_SEGMENT}(?:,{SCOPE_SEGMENT})*\)!?: [\x20-\x7E]+$"
+          )
+
+          title = os.environ.get("PR_TITLE", "")
+          errors = []
+
+          if not title:
+              errors.append("PR title must not be empty.")
+          else:
+              if "\n" in title or "\r" in title:
+                  errors.append("PR title must be a single line (newlines are not allowed).")
+              if any(
+                  (ord(ch) < 0x20 or ord(ch) > 0x7E) and ch not in ("\n", "\r")
+                  for ch in title
+              ):
+                  errors.append(
+                      "PR title must contain printable ASCII characters only "
+                      "(no non-ASCII or control characters)."
+                  )
+              if title != title.strip():
+                  errors.append("PR title must not have leading or trailing whitespace.")
+
+              if ":" not in title:
+                  errors.append(
+                      "Missing ': ' separator; expected '<type>(<scope>): <subject>'."
+                  )
+              else:
+                  prefix, rest = title.split(":", 1)
+                  header_match = HEADER_PREFIX_RE.fullmatch(prefix)
+                  if not header_match:
+                      errors.append(
+                          "Header before ':' must match '<type>(<scope>)' "
+                          "(with optional '!' before ':')."
+                      )
+                  else:
+                      pr_type = header_match.group("type")
+                      scope = header_match.group("scope")
+                      if pr_type not in ALLOWED_TYPES:
+                          if pr_type.lower() in ALLOWED_TYPES:
+                              errors.append(
+                                  f"Type {pr_type!r} must be lowercase (use {pr_type.lower()!r})."
+                              )
+                          else:
+                              errors.append(
+                                  f"Unknown type {pr_type!r}. "
+                                  f"Allowed types: {', '.join(ALLOWED_TYPES)}."
+                              )
+                      if not scope:
+                          errors.append(
+                              "A lowercase scope in parentheses is required, e.g. 'feat(scope): ...'."
+                          )
+                      elif not SCOPE_RE.fullmatch(scope):
+                          errors.append(
+                              f"Invalid scope {scope!r}. Use lowercase letters, digits, "
+                              "'.', '_', or '-' (comma-separated for multiple scopes, no spaces)."
+                          )
+
+                  if not rest.startswith(" "):
+                      errors.append("Put a single space after ':' before the subject.")
+                  else:
+                      subject = rest[1:]
+                      if subject != subject.strip():
+                          errors.append(
+                              "Subject must not have leading or trailing whitespace "
+                              "(use a single space after ':')."
+                          )
+                      if len(subject) < MIN_SUBJECT_LEN:
+                          errors.append(
+                              f"Subject is too short ({len(subject)} chars; "
+                              f"minimum is {MIN_SUBJECT_LEN})."
+                          )
+                      elif len(subject) > MAX_SUBJECT_LEN:
+                          errors.append(
+                              f"Subject is too long ({len(subject)} chars; "
+                              f"maximum is {MAX_SUBJECT_LEN})."
+                          )
+                      if subject.endswith("."):
+                          errors.append("Subject must not end with a period '.'.")
+
+              if not errors and not FULL_TITLE_RE.fullmatch(title):
+                  errors.append("PR title does not match '<type>(<scope>): <subject>'.")
+
+          if errors:
+              print(f"Invalid PR title: {title!r}", file=sys.stderr)
+              print("", file=sys.stderr)
+              print("Reasons:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              print("", file=sys.stderr)
+              print("Expected format: <type>(<scope>)[!]: <subject>", file=sys.stderr)
+              print(f"Allowed types: {', '.join(ALLOWED_TYPES)}", file=sys.stderr)
+              print(
+                  f"Subject: {MIN_SUBJECT_LEN}-{MAX_SUBJECT_LEN} printable ASCII chars, "
+                  "single line, no trailing period.",
+                  file=sys.stderr,
+              )
+              print("", file=sys.stderr)
+              print("Examples:", file=sys.stderr)
+              print(
+                  "  feat(serve): add option for streaming request limits",
+                  file=sys.stderr,
+              )
+              print(
+                  "  fix(gemma): guard packed image assertions off CUDA",
+                  file=sys.stderr,
+              )
+              print(
+                  "  perf(qwen): fuse delta rule projections for prefill",
+                  file=sys.stderr,
+              )
+              print(
+                  "  docs(readme): link published checkpoints and API docs",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Valid PR title: {title!r}")
+          PY

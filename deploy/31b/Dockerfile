@@ -26,11 +26,12 @@ RUN pip install \
     accelerate==1.15.0 \
     backports-zstd==1.8.0 \
     hf-xet==1.8.0 \
-    huggingface-hub==1.33.0 \
+    huggingface-hub==2.8.0 \
+    kernels==0.19.3 \
     pillow==13.0.0 \
     pybase64==1.5.2 \
     safetensors==0.8.0 \
-    transformers==5.21.0 \
+    transformers==5.25.0 \
     && python3 -c "import torch, torchvision, triton; assert torch.__version__ == '2.14.1+cu130', torch.__version__"
 
 COPY LICENSE pyproject.toml README.md ./

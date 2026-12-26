@@ -216,16 +216,18 @@ def warm_up(decider: Any, request: Request) -> None:
 
 def load_decider(checkpoint: str, device: torch.device | str | None, max_length: int = DEFAULT_MAX_LENGTH,
                  fp8: bool = False, triton_attention: bool = False, graphs: bool = False,
-                 backend: str = BACKEND_TORCH, quantize_bits: int | None = None,
-                 group_size: int | None = None) -> tuple[Decider, Request]:
+                 backend: str = BACKEND_TORCH, quantize_bits: int | None = None, group_size: int | None = None,
+                 *, graph_buckets: Sequence[int] | None = None) -> tuple[Decider, Request]:
     """The ``Decider``, reading sequences of up to ``max_length`` tokens, and the request that warms it up, on one
     GPU (or Apple Silicon with ``backend="mlx"``). ``fp8``: the decoder projections in FP8. ``triton_attention``: the
     global layers' attention in one Triton kernel (``families.gemma.triton_attention``). ``graphs``: CUDA graphs
     captured last, on the FP8 projections with ``fp8``, where they apply (Gemma: single-question text-only requests up
     to the graphs' limit, not with the ``blackwell`` extra's kernels; Qwen3.5: any request read as one sequence,
     several questions or a screenshot included, up to min(``max_length``, 65,536) tokens, captured after compiling the
-    layers, minutes); other passes run without the graphs. A path the backbone or backend does not run is refused
-    before loading (``serve.paths``)."""
+    layers, minutes). ``graph_buckets`` limits Qwen3.5 capture to the selected sizes; passes without a captured
+    bucket run eagerly. A path the backbone or backend does not run is refused before loading (``serve.paths``)."""
+    if graph_buckets is not None and not graphs:
+        raise ValueError("graph_buckets requires graphs=True")
     require(checkpoint, fp8=fp8, triton_attention=triton_attention, graphs=graphs, backend=backend, device=device)
     if backend == BACKEND_MLX:
         decider = Decider.from_pretrained(checkpoint, device=device or BACKEND_MLX, max_length=max_length,
@@ -234,13 +236,20 @@ def load_decider(checkpoint: str, device: torch.device | str | None, max_length:
     if quantize_bits is not None or group_size is not None:
         raise ValueError(f"quantize_bits and group_size are only supported for backend={BACKEND_MLX!r}")
     qwen = backbone_type(checkpoint) == QWEN
+    if graph_buckets is not None:
+        if not qwen or (device is not None and torch.device(device).type != "cuda"):
+            raise ValueError("graph_buckets requires a Qwen3.5 checkpoint on CUDA")
+        qwen_graphs.selected_buckets(max_length, graph_buckets)
     decider = Decider.from_pretrained(checkpoint, device=device, max_length=max_length)
     if fp8:
         (qwen_fp8.quantize if qwen else quantize)(decider.model)
     if triton_attention:
         enable_attention(decider.model, max_length)
     if graphs:
-        (qwen_graphs.fast if qwen else gemma_graphs.fast)(decider)
+        if qwen:
+            qwen_graphs.fast(decider, graph_buckets=graph_buckets)
+        else:
+            gemma_graphs.fast(decider)
     return decider, warmup_request(checkpoint)
 
 
@@ -581,6 +590,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--allow-remote-images", action="store_true", help="allow fetching HTTP(S) images")
     parser.add_argument("--fp8", action="store_true", help="the decoder projections in FP8")
     parser.add_argument("--graphs", action="store_true", help="CUDA graphs captured at startup")
+    parser.add_argument("--graph-buckets", nargs="+", type=positive, metavar="TOKENS",
+                        help="only capture these Qwen3.5 bucket sizes (requires --graphs)")
     parser.add_argument("--triton-attention", action="store_true",
                         help="the global layers' attention in one Triton kernel (sm_120)")
     parser.add_argument("--backend", choices=BACKENDS, default=BACKEND_TORCH,
@@ -591,7 +602,10 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="quantization group size for --backend mlx (default: 64)")
     parser.add_argument("--max-length", type=positive, default=DEFAULT_MAX_LENGTH,
                         help="the longest sequence in tokens")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.graph_buckets is not None and not args.graphs:
+        parser.error("--graph-buckets requires --graphs")
+    return args
 
 
 def main() -> None:
@@ -604,7 +618,7 @@ def main() -> None:
         decider, warmup = load_decider(args.checkpoint, None, args.max_length, fp8=args.fp8,
                                        triton_attention=args.triton_attention, graphs=args.graphs,
                                        backend=BACKEND_MLX, quantize_bits=args.quantize_bits,
-                                       group_size=args.group_size)
+                                       group_size=args.group_size, graph_buckets=args.graph_buckets)
         loaded = time.time()
         warm_up(decider, warmup)
         ranks = Ranks(Runner(decider, None), [])
@@ -634,7 +648,8 @@ def main() -> None:
               for other in range(1, world)]
     started = time.time()
     decider, warmup = load_decider(args.checkpoint, device, args.max_length, fp8=args.fp8,
-                                   triton_attention=args.triton_attention, graphs=args.graphs)
+                                   triton_attention=args.triton_attention, graphs=args.graphs,
+                                   graph_buckets=args.graph_buckets)
     loaded = time.time()
     warm_up(decider, warmup)
     runner = Runner(decider, device)

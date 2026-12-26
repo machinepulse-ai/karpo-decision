@@ -154,6 +154,10 @@ other GPUs keep one scale per row.
 single-question text-only requests up to the Gemma graphs' limit, not with the `blackwell` extra's kernels. Qwen3.5:
 any request read as one sequence (several questions or a screenshot included) up to min(`--max-length`, 65,536)
 tokens. Other passes run without the graphs.
+With Qwen3.5, use `--graphs --graph-buckets 4096` to capture only the 4,096-token bucket at startup. Requests whose
+length rounds to that bucket replay it. Other lengths run eagerly and can still use the full `--max-length`.
+To capture several buckets, list their sizes separated by spaces. By default `--graphs` captures all supported
+buckets up to `--max-length`.
 `--triton-attention` runs the global layers' attention in one Triton kernel on sm_120 GPUs, twice as fast; requests of
 16k-32k tokens take 1.2-1.4x less time (answers move by bf16 noise).
 

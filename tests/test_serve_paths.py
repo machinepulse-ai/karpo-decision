@@ -187,7 +187,8 @@ def qwen_calls(tmp_path, monkeypatch):
     decider, calls = types.SimpleNamespace(model="packed"), []
     monkeypatch.setattr(server.Decider, "from_pretrained", classmethod(lambda cls, directory, **_: decider))
     monkeypatch.setattr(server.qwen_fp8, "quantize", lambda model: calls.append(("fp8", model)))
-    monkeypatch.setattr(server.qwen_graphs, "fast", lambda d: calls.append(("graphs", d)) or True)
+    monkeypatch.setattr(server.qwen_graphs, "fast",
+                        lambda d, *, graph_buckets: calls.append(("graphs", d, graph_buckets)) or True)
     monkeypatch.setattr(server.graphs, "fast", lambda *_: pytest.fail("Gemma graphs"))
     monkeypatch.setattr(server, "quantize", lambda *_: pytest.fail("Gemma FP8"))
     return checkpoint(tmp_path, "qwen3_5", template=QWEN_TEMPLATE), decider, calls
@@ -196,13 +197,35 @@ def qwen_calls(tmp_path, monkeypatch):
 def test_qwen_graphs_capture_without_quantizing(tmp_path, monkeypatch):
     path, decider, calls = qwen_calls(tmp_path, monkeypatch)
     assert server.load_decider(path, "cuda:0", graphs=True)[0] is decider
-    assert calls == [("graphs", decider)]
+    assert calls == [("graphs", decider, None)]
+
+
+def test_qwen_graphs_capture_the_requested_buckets(tmp_path, monkeypatch):
+    path, decider, calls = qwen_calls(tmp_path, monkeypatch)
+    args = server.arguments(["--checkpoint", path, "--graphs", "--graph-buckets", "4096", "8192"])
+    loaded, _ = server.load_decider(args.checkpoint, "cuda:0", graphs=args.graphs, graph_buckets=args.graph_buckets)
+    assert loaded is decider
+    assert calls == [("graphs", decider, [4096, 8192])]
+
+
+@pytest.mark.parametrize(("backbone", "device", "buckets", "error"), [
+    ("qwen3_5", "cuda:0", [4000], "invalid Qwen3.5 graph bucket sizes"),
+    ("qwen3_5", "cuda:0", [8192], "invalid Qwen3.5 graph bucket sizes"),
+    ("qwen3_5", "cuda:0", [], "at least one bucket size"),
+    ("gemma4", "cuda:0", [4096], "requires a Qwen3.5 checkpoint on CUDA"),
+    ("qwen3_5", "cpu", [4096], "requires a Qwen3.5 checkpoint on CUDA"),
+])
+def test_graph_bucket_validation_precedes_loading(tmp_path, monkeypatch, backbone, device, buckets, error):
+    path = checkpoint(tmp_path, backbone)
+    monkeypatch.setattr(server.Decider, "from_pretrained", classmethod(lambda *_, **__: pytest.fail("loaded")))
+    with pytest.raises(ValueError, match=error):
+        server.load_decider(path, device, max_length=4096, graphs=True, graph_buckets=buckets)
 
 
 def test_qwen_fp8_with_graphs_quantizes_then_captures_once(tmp_path, monkeypatch):
     path, decider, calls = qwen_calls(tmp_path, monkeypatch)
     server.load_decider(path, "cuda:0", fp8=True, graphs=True)
-    assert calls == [("fp8", "packed"), ("graphs", decider)]
+    assert calls == [("fp8", "packed"), ("graphs", decider, None)]
 
 
 def test_qwen_fp8_only_quantizes(tmp_path, monkeypatch):
@@ -220,6 +243,12 @@ def test_qwen_plain_captures_nothing(tmp_path, monkeypatch):
 def test_the_server_takes_graphs_from_its_flag():
     assert not server.arguments(["--checkpoint", "c"]).graphs
     assert server.arguments(["--checkpoint", "c", "--graphs"]).graphs
+
+
+def test_graph_bucket_flag_requires_graphs(capsys):
+    with pytest.raises(SystemExit):
+        server.arguments(["--checkpoint", "c", "--graph-buckets", "4096"])
+    assert "--graph-buckets requires --graphs" in capsys.readouterr().err
 
 
 def test_the_server_no_longer_takes_no_fast(capsys):

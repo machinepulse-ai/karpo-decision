@@ -21,6 +21,7 @@ its intermediate tensors after capture and the buckets share one memory pool the
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -173,13 +174,26 @@ FINE_BUCKETS = ((64, 2048), (128, 4096), (256, 8192), (512, 16384), (1024, 32768
 RECOMPILE_LIMIT = 16
 
 
-def fast(decider: Any) -> bool:
-    """The layers compiled while a CUDA graph is captured for every bucket up to min(``decider.max_length``, the
-    largest fine bucket, 65,536) (minutes), then the eager layers again: a replay runs the recorded kernels, and a
-    pack with no graph runs the plain path. False off CUDA. A bidirectional model's last layer runs at the markers
-    only, outside the graphs, and is never compiled."""
+def selected_buckets(max_length: int, graph_buckets: Sequence[int]) -> list[int]:
+    """Valid fine bucket sizes, largest first."""
+    selected = set(graph_buckets)
+    if not selected:
+        raise ValueError("graph_buckets must contain at least one bucket size")
+    invalid = selected.difference(sizes(max_length, FINE_BUCKETS))
+    if invalid:
+        raise ValueError(f"invalid Qwen3.5 graph bucket sizes {sorted(invalid)} for max_length={max_length}")
+    return sorted(selected, reverse=True)
+
+
+def fast(decider: Any, *, graph_buckets: Sequence[int] | None = None) -> bool:
+    """Compile the layers during CUDA graph capture, then restore the eager layers. Capture the selected fine
+    buckets, or all fine buckets up to min(``decider.max_length``, 65,536) by default. A replay runs the recorded
+    kernels, and a pack with no graph runs the plain path. False off CUDA. A bidirectional model's last layer runs
+    at the markers only, outside the graphs, and is never compiled."""
     if decider.device.type != "cuda":
         return False
+    selected = None if graph_buckets is None else selected_buckets(decider.max_length, graph_buckets)
+    max_tokens = min(decider.max_length, FINE_BUCKETS[-1][1]) if selected is None else selected[0]
     model = decider.model
     torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
     layers = model.layers[:-1] if model.prune_last else model.layers
@@ -187,11 +201,17 @@ def fast(decider: Any) -> bool:
     compiled = [torch.compile(forward, dynamic=True) for forward in eager]
     for layer, forward in zip(layers, compiled, strict=True):
         layer.packed_forward = forward
-    graphs = CudaGraphs(model, min(decider.max_length, FINE_BUCKETS[-1][1]), FINE_BUCKETS, WARMUP)
-    with torch.cuda.device(decider.device):
-        graphs.capture_all()
-    for layer, forward in zip(layers, eager, strict=True):
-        layer.packed_forward = forward
+    try:
+        with torch.cuda.device(decider.device):
+            graphs = CudaGraphs(model, max_tokens, FINE_BUCKETS, WARMUP)
+            if selected is None:
+                graphs.capture_all()
+            else:
+                for size in selected:
+                    graphs.capture(size)
+    finally:
+        for layer, forward in zip(layers, eager, strict=True):
+            layer.packed_forward = forward
     graphs.compiled = compiled
     decider.model = graphs
     return True
